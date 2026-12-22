@@ -1,0 +1,68 @@
+using System.IO;
+using System.Net;
+using System.Windows;
+using PocketDrive.Connectivity;
+
+namespace PocketDrive.Desktop;
+
+public partial class App : Application
+{
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        try
+        {
+            MainWindow = new MainWindow(DesktopOptions.Parse(e.Args));
+            MainWindow.Show();
+        }
+        catch (Exception error) when (error is ArgumentException or IOException)
+        {
+            MessageBox.Show(error.Message, "PocketDrive", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(2);
+        }
+    }
+}
+
+public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddress, int Port)
+{
+    public static DesktopOptions Parse(string[] args)
+    {
+        var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PocketDrive", "Phase0");
+        var listenAddress = IPAddress.Loopback;
+        var port = 47821;
+        for (var index = 0; index < args.Length; index += 2)
+        {
+            if (index + 1 == args.Length)
+            {
+                throw new ArgumentException($"Missing value for {args[index]}.");
+            }
+            var value = args[index + 1];
+            switch (args[index])
+            {
+                case "--data":
+                    dataDirectory = Path.GetFullPath(value);
+                    break;
+                case "--listen":
+                    if (!IPAddress.TryParse(value, out var address) || !LocalAddresses.IsLocalPeerAddress(address))
+                    {
+                        throw new ArgumentException("--listen requires an IPv4 address on a local PocketDrive interface.");
+                    }
+                    listenAddress = address;
+                    break;
+                case "--port":
+                    if (!TryGetPort(value, out port))
+                    {
+                        throw new ArgumentException("--port must be between 1 and 65535.");
+                    }
+                    break;
+                default:
+                    throw new ArgumentException($"Unknown option {args[index]}. Use --data, --listen or --port.");
+            }
+        }
+        return new DesktopOptions(dataDirectory, listenAddress, port);
+    }
+
+    public static bool TryGetPort(string value, out int port) =>
+        int.TryParse(value, out port) && port is >= 1 and <= ushort.MaxValue;
+}

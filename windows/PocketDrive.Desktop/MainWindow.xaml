@@ -1,0 +1,103 @@
+<Window x:Class="PocketDrive.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PocketDrive" Width="860" Height="874" MinWidth="530" MinHeight="500"
+        Style="{StaticResource {x:Type Window}}"
+        Background="#F0F4F9" WindowStartupLocation="CenterScreen" Icon="PocketDrive.ico">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="25,21,25,14">
+            <DockPanel LastChildFill="True" Margin="0,0,0,20">
+                <Border DockPanel.Dock="Left" Background="{StaticResource Accent}" Width="48" Height="48"
+                        CornerRadius="11" Margin="0,0,13,0" VerticalAlignment="Center">
+                    <TextBlock Text="&#xEDA2;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="White"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <StackPanel>
+                    <TextBlock Text="PocketDrive" FontSize="31" FontWeight="SemiBold" />
+                    <TextBlock Text="Wireless connectivity test" Style="{StaticResource SubtleText}" />
+                </StackPanel>
+            </DockPanel>
+
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Storage server" Style="{StaticResource SectionTitle}" />
+                    <TextBlock x:Name="ServerStatus" Text="Starting…" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                    <WrapPanel Margin="0,10,0,0" VerticalAlignment="Center">
+                        <StackPanel Margin="0,0,10,8">
+                            <TextBlock Text="Listen address" x:Name="AddressLabel" />
+                            <ComboBox x:Name="AddressBox" MinWidth="232" Height="34" VerticalContentAlignment="Center"
+                                      AutomationProperties.LabeledBy="{Binding ElementName=AddressLabel}" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,12,8">
+                            <TextBlock Text="Port" x:Name="PortLabel" />
+                            <TextBox x:Name="PortBox" Width="83" MaxLength="5"
+                                     AutomationProperties.LabeledBy="{Binding ElementName=PortLabel}" />
+                        </StackPanel>
+                        <Button x:Name="ApplyServerButton" Content="Start server" Click="ApplyServer_Click" VerticalAlignment="Bottom"
+                                Style="{StaticResource PrimaryButton}" />
+                        <Button x:Name="StopServerButton" Content="Stop server" Click="StopServer_Click" VerticalAlignment="Bottom" />
+                    </WrapPanel>
+                    <TextBlock x:Name="DiscoveryStatus" Margin="0,3,0,0" Style="{StaticResource SubtleText}" />
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Wireless connection" Style="{StaticResource SectionTitle}" />
+                    <TextBlock x:Name="WirelessStatus" AutomationProperties.LiveSetting="Polite" />
+                    <WrapPanel Margin="0,10,0,0">
+                        <Button x:Name="DirectButton" Content="Start Wi-Fi Direct" Click="StartDirect_Click" />
+                        <Button x:Name="AccessPointButton" Content="Start private AP" Click="StartAccessPoint_Click" />
+                        <Button x:Name="StopWirelessButton" Content="Stop wireless" Click="StopWireless_Click" />
+                    </WrapPanel>
+                    <StackPanel x:Name="AccessPointDetails" Visibility="Collapsed">
+                        <WrapPanel>
+                            <StackPanel Margin="0,0,10,8">
+                                <TextBlock x:Name="SsidLabel" Text="Network name" />
+                                <TextBox x:Name="SsidBox" MinWidth="200" Style="{StaticResource Readout}"
+                                         AutomationProperties.LabeledBy="{Binding ElementName=SsidLabel}" />
+                            </StackPanel>
+                            <StackPanel Margin="0,0,10,8">
+                                <TextBlock x:Name="PassphraseLabel" Text="Wi-Fi passphrase" />
+                                <TextBox x:Name="PassphraseBox" MinWidth="220" Style="{StaticResource Readout}"
+                                         AutomationProperties.LabeledBy="{Binding ElementName=PassphraseLabel}" />
+                            </StackPanel>
+                        </WrapPanel>
+                        <TextBlock Text="Enter this network and passphrase in PocketDrive Mobile, then approve the Android Wi-Fi prompt."
+                                   Margin="0,0,0,8" Style="{StaticResource SubtleText}" />
+                    </StackPanel>
+                    <WrapPanel>
+                        <Button x:Name="BleButton" Content="Start BLE beacon" Click="ToggleBle_Click" />
+                        <TextBlock x:Name="BleStatus" Text="Bluetooth beacon off." Margin="0,8,0,8"
+                                   Style="{StaticResource SubtleText}" AutomationProperties.LiveSetting="Polite" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Pair Android" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Compare the server fingerprint on Android before entering the one-time pairing code."
+                               Style="{StaticResource SubtleText}" />
+                    <TextBlock Text="Server SHA-256 fingerprint" x:Name="FingerprintLabel" Margin="0,10,0,2" />
+                    <TextBox x:Name="FingerprintBox" TextWrapping="Wrap" Style="{StaticResource Readout}"
+                             AutomationProperties.LabeledBy="{Binding ElementName=FingerprintLabel}" />
+                    <WrapPanel Margin="0,9,0,0">
+                        <StackPanel Margin="0,0,10,8">
+                            <TextBlock Text="Pairing code" x:Name="CodeLabel" />
+                            <TextBox x:Name="CodeBox" MinWidth="215" Style="{StaticResource Readout}"
+                                     AutomationProperties.LabeledBy="{Binding ElementName=CodeLabel}" />
+                        </StackPanel>
+                        <Button x:Name="PairButton" Content="New pairing code" Click="NewCode_Click" VerticalAlignment="Bottom" />
+                        <TextBlock x:Name="CodeExpiry" Margin="0,0,0,17" VerticalAlignment="Bottom"
+                                   Style="{StaticResource SubtleText}" />
+                    </WrapPanel>
+                    <WrapPanel>
+                        <Button x:Name="RevokeButton" Content="Revoke all devices" Click="Revoke_Click" />
+                        <TextBlock x:Name="DeviceStatus" Margin="0,8,0,8" Style="{StaticResource SubtleText}" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

@@ -1,0 +1,11 @@
+/artifacts/
+**/bin/
+**/obj/
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+*.jks
+*.keystore
+*.pfx
+.idea/

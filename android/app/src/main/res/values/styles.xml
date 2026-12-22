@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.PocketDrive" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#367E75</item>
+    </style>
+</resources>

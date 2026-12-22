@@ -1,0 +1,219 @@
+package com.pocketdrive.mobile.transport
+
+import android.net.Network
+import okhttp3.ConnectionSpec
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONObject
+import java.io.Closeable
+import java.io.IOException
+import java.net.Proxy
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.X509TrustManager
+
+const val DEFAULT_PORT = 47821
+const val MAX_TEST_SIZE = 16L * 1024 * 1024 * 1024
+
+private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+private val byteMediaType = "application/octet-stream".toMediaType()
+private val fingerprintPattern = Regex("[0-9a-f]{64}")
+private val transferIdPattern = Regex("[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", RegexOption.IGNORE_CASE)
+
+fun normalizeFingerprint(value: String): String = value.trim().replace(":", "").lowercase().also {
+    require(it.matches(fingerprintPattern)) { "Enter the certificate SHA-256 shown on the Windows computer." }
+}
+
+fun parseEndpoint(value: String): HttpUrl {
+    val address = value.trim()
+    val uri = if (address.startsWith("https://", ignoreCase = true)) address else "https://$address"
+    val endpoint = uri.toHttpUrlOrNull()
+    require(endpoint != null && endpoint.isHttps && endpoint.encodedPath == "/" &&
+        endpoint.query == null && endpoint.fragment == null &&
+        endpoint.username.isEmpty() && endpoint.password.isEmpty()) {
+        "Enter a Windows host address with an optional port, for example 192.168.0.10:47821."
+    }
+    val authority = uri.substringAfter("://").removeSuffix("/")
+    val hasExplicitPort = authority.substringAfterLast(']').contains(':')
+    return if (hasExplicitPort) endpoint else endpoint.newBuilder().port(DEFAULT_PORT).build()
+}
+
+fun validateTransferId(value: String): String = value.trim().also {
+    require(it.matches(transferIdPattern)) { "Enter the transfer ID displayed by PocketDrive." }
+}
+
+fun ByteArray.hexDigest(): String = joinToString("") { "%02x".format(it) }
+
+data class PairingResult(val deviceId: String, val token: String)
+
+data class TransferStatus(
+    val id: String,
+    val size: Long,
+    val sha256: String,
+    val chunkSize: Int,
+    val receivedBytes: Long,
+    val state: String,
+) {
+    companion object {
+        fun from(json: JSONObject): TransferStatus {
+            val id = validateTransferId(json.getString("id"))
+            val size = json.getLong("size")
+            val digest = normalizeFingerprint(json.getString("sha256"))
+            val chunk = json.getInt("chunkSize")
+            val received = json.getLong("receivedBytes")
+            val state = json.getString("state")
+            if (size !in 0L..MAX_TEST_SIZE || chunk !in 1..(16 * 1024 * 1024) ||
+                received !in 0L..size || (received != size && received % chunk != 0L) ||
+                state !in setOf("uploading", "complete", "canceled") ||
+                (state == "complete" && received != size)) {
+                throw IOException("Windows returned invalid transfer state.")
+            }
+            return TransferStatus(id, size, digest, chunk, received, state)
+        }
+    }
+}
+
+class ApiFailure(val status: Int) : IOException(
+    when (status) {
+        401, 403 -> "Windows refused access. Check pairing or generate a new code."
+        404 -> "Windows could not find this transfer."
+        409 -> "The transfer state changed. Check the transfer and try again."
+        422 -> "Windows could not verify the uploaded file SHA-256."
+        429 -> "Too many requests. Wait briefly before trying again."
+        507 -> "Windows has insufficient storage for this test."
+        else -> "Windows returned HTTP $status."
+    },
+)
+
+class PocketDriveApi(
+    private val endpoint: HttpUrl,
+    fingerprint: String,
+    network: Network?,
+    private val token: String?,
+) : Closeable {
+    private val trust = PinnedServerTrust(fingerprint)
+    private val client = OkHttpClient.Builder().apply {
+        val tls = SSLContext.getInstance("TLS")
+        tls.init(null, arrayOf(trust), null)
+        sslSocketFactory(tls.socketFactory, trust)
+        // Across Wi-Fi interfaces the IP can change. An exact user-verified certificate
+        // identifies the server in both callbacks, independently of its network address.
+        hostnameVerifier { _, session ->
+            try {
+                val peer = session.peerCertificates.firstOrNull() as? X509Certificate
+                peer != null && trust.matches(peer)
+            } catch (_: SSLPeerUnverifiedException) {
+                false
+            }
+        }
+        connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+        followRedirects(false)
+        followSslRedirects(false)
+        retryOnConnectionFailure(false)
+        proxy(Proxy.NO_PROXY)
+        connectTimeout(10, TimeUnit.SECONDS)
+        readTimeout(30, TimeUnit.SECONDS)
+        writeTimeout(30, TimeUnit.SECONDS)
+        if (network != null) {
+            socketFactory(network.socketFactory)
+            dns(object : Dns {
+                override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
+            })
+        }
+    }.build()
+
+    fun health(): String = json(request("server/health", authenticated = false)).getString("status")
+
+    fun pair(code: String, name: String): PairingResult {
+        val body = JSONObject().put("code", code).put("deviceName", name)
+        val response = json(request("pairing/verify", authenticated = false).post(body.body()))
+        val token = normalizeFingerprint(response.getString("token"))
+        return PairingResult(response.getString("deviceId"), token)
+    }
+
+    fun echo(message: String): String = json(request("poc/echo")
+        .post(JSONObject().put("message", message).body())).getString("message")
+
+    fun create(size: Long, sha256: String): TransferStatus = status(request("transfers")
+        .post(JSONObject().put("size", size).put("sha256", sha256).body()))
+
+    fun inspect(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}"))
+
+    fun upload(id: String, index: Long, bytes: ByteArray, count: Int): TransferStatus =
+        status(request("transfers/${validateTransferId(id)}/chunks/$index")
+            .put(bytes.toRequestBody(byteMediaType, 0, count)))
+
+    fun complete(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}/complete")
+        .post(ByteArray(0).toRequestBody()))
+
+    fun download(id: String, offset: Long): Response {
+        val request = request("transfers/${validateTransferId(id)}/download")
+            .header("Accept-Encoding", "identity")
+        if (offset > 0) request.header("Range", "bytes=$offset-")
+        return execute(request)
+    }
+
+    private fun request(path: String, authenticated: Boolean = true): Request.Builder {
+        val url = endpoint.newBuilder().addPathSegments("api/v1/$path").build()
+        return Request.Builder().url(url).apply {
+            if (authenticated) {
+                check(token != null) { "Pair with Windows before using authenticated tests." }
+                header("Authorization", "Bearer $token")
+            }
+        }
+    }
+
+    private fun status(request: Request.Builder): TransferStatus = TransferStatus.from(json(request))
+
+    private fun json(request: Request.Builder): JSONObject = execute(request).use { response ->
+        val body = response.body ?: throw IOException("Windows returned an empty response.")
+        val source = body.source()
+        if (source.request(32_769)) throw IOException("Windows returned an oversized response.")
+        JSONObject(source.readUtf8())
+    }
+
+    private fun execute(request: Request.Builder): Response {
+        val response = client.newCall(request.build()).execute()
+        if (response.isSuccessful) return response
+        response.close()
+        throw ApiFailure(response.code)
+    }
+
+    private fun JSONObject.body() = toString().toRequestBody(jsonMediaType)
+
+    override fun close() {
+        client.dispatcher.cancelAll()
+        client.connectionPool.evictAll()
+    }
+}
+
+private class PinnedServerTrust(fingerprint: String) : X509TrustManager {
+    private val fingerprintBytes = normalizeFingerprint(fingerprint).chunked(2)
+        .map { it.toInt(16).toByte() }.toByteArray()
+
+    fun matches(certificate: X509Certificate): Boolean = MessageDigest.isEqual(
+        fingerprintBytes, MessageDigest.getInstance("SHA-256").digest(certificate.encoded),
+    )
+
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        val leaf = chain?.firstOrNull() ?: throw CertificateException("Windows did not present a certificate.")
+        leaf.checkValidity()
+        if (!matches(leaf)) throw CertificateException("Windows certificate SHA-256 does not match the trusted value.")
+    }
+
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        throw CertificateException("PocketDrive Mobile does not accept TLS clients.")
+    }
+
+    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+}
