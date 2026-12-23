@@ -7,8 +7,10 @@ namespace PocketDrive.Server;
 internal sealed class Pairing(LocalState state)
 {
     private const string DevicesFilename = "devices.json";
+    private static readonly TimeSpan CodeLifetime = TimeSpan.FromMinutes(5);
     private readonly object sync = new();
     private List<Device> devices = state.Read<List<Device>>(DevicesFilename) ?? [];
+    private readonly Dictionary<Guid, DateTimeOffset> lastSeen = [];
     private byte[]? code;
     private long codeTimestamp;
 
@@ -17,14 +19,36 @@ internal sealed class Pairing(LocalState state)
         get { lock (sync) return devices.Count; }
     }
 
-    public string CreateCode()
+    public bool HasActiveSession
+    {
+        get
+        {
+            lock (sync)
+            {
+                ExpireCode();
+                return code is not null;
+            }
+        }
+    }
+
+    public IReadOnlyList<TrustedDevice> GetTrustedDevices()
+    {
+        lock (sync)
+        {
+            return devices.Select(device => new TrustedDevice(device.Name,
+                lastSeen.TryGetValue(device.Id, out var seen) ? seen : null)).ToArray();
+        }
+    }
+
+    public PairingSession CreateSession()
     {
         lock (sync)
         {
             ClearCode();
             code = RandomNumberGenerator.GetBytes(12);
             codeTimestamp = TimeProvider.System.GetTimestamp();
-            return Convert.ToHexStringLower(code);
+            return new PairingSession(Convert.ToHexStringLower(code),
+                TimeProvider.System.GetUtcNow().Add(CodeLifetime));
         }
     }
 
@@ -37,8 +61,7 @@ internal sealed class Pairing(LocalState state)
         {
             try
             {
-                if (TimeProvider.System.GetElapsedTime(codeTimestamp) > TimeSpan.FromMinutes(5))
-                    ClearCode();
+                ExpireCode();
                 if (code is null || devices.Count >= 16 || !CryptographicOperations.FixedTimeEquals(code, submitted))
                     return null;
 
@@ -49,6 +72,7 @@ internal sealed class Pairing(LocalState state)
                     List<Device> updated = [.. devices, device];
                     state.Write(DevicesFilename, updated);
                     devices = updated;
+                    lastSeen[device.Id] = TimeProvider.System.GetUtcNow();
                     ClearCode();
                     return new PairingResponse(Convert.ToHexStringLower(token), device.Id);
                 }
@@ -72,11 +96,19 @@ internal sealed class Pairing(LocalState state)
 
         var digest = SHA256.HashData(token);
         CryptographicOperations.ZeroMemory(token);
-        lock (sync)
+        try
         {
-            return devices.FirstOrDefault(device =>
-                CryptographicOperations.FixedTimeEquals(device.TokenHash, digest))?.Id;
+            lock (sync)
+            {
+                var device = devices.FirstOrDefault(device =>
+                    CryptographicOperations.FixedTimeEquals(device.TokenHash, digest));
+                if (device is null)
+                    return null;
+                lastSeen[device.Id] = TimeProvider.System.GetUtcNow();
+                return device.Id;
+            }
         }
+        finally { CryptographicOperations.ZeroMemory(digest); }
     }
 
     public int RevokeAll()
@@ -86,9 +118,16 @@ internal sealed class Pairing(LocalState state)
             var count = devices.Count;
             state.Write(DevicesFilename, Array.Empty<Device>());
             devices = [];
+            lastSeen.Clear();
             ClearCode();
             return count;
         }
+    }
+
+    private void ExpireCode()
+    {
+        if (code is not null && TimeProvider.System.GetElapsedTime(codeTimestamp) >= CodeLifetime)
+            ClearCode();
     }
 
     private void ClearCode()
@@ -110,3 +149,11 @@ internal sealed class Pairing(LocalState state)
 }
 
 internal sealed record PairingResponse(string Token, Guid DeviceId);
+
+public sealed class PairingSession(string token, DateTimeOffset expiresAt)
+{
+    public string Token { get; } = token;
+    public DateTimeOffset ExpiresAt { get; } = expiresAt;
+}
+
+public sealed record TrustedDevice(string Name, DateTimeOffset? LastSeen);

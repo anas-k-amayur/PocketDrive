@@ -1,5 +1,15 @@
-# Phase 0 API
+# Local API
 
-The [OpenAPI document](../protocol/openapi.yaml) describes the implemented Kestrel surface. The default port is TCP 47821. Requests use a specific IPv4 interface, HTTPS and the leaf certificate fingerprint shown on Windows. Public endpoints return server identity and health. Echo and transfer endpoints require `Authorization: Bearer <token>`.
+See the [OpenAPI contract](../protocol/openapi.yaml) and [QR pairing format](../protocol/pairing.md). HTTP requests use pinned HTTPS. Device bearer authentication protects storage, manifest, media and transfer routes.
 
-Errors use HTTP problem details with a status and a short title. The transfer protocol uses a byte count from the authoritative server manifest. See [pairing](../protocol/pairing.md) and [transfers](../protocol/transfer.md) for sequencing. Production file, storage and backup routes are pending in the [roadmap](DEVELOPMENT_ROADMAP.md).
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/storage` | Current stable destination ID, availability and capacity |
+| `GET /api/v1/backup/manifest` | Paginated revision changes, including missing records |
+| `GET /api/v1/backup/status` and `/backup/history` | Counts and recent device backup entries |
+| `POST /api/v1/backup/verify` | Rehash an existing backup before freeing local space |
+| `POST /api/v1/transfers` | Create or resume a media upload by operation ID |
+| `GET /api/v1/media` | Paginated verified library |
+| `GET /api/v1/media/{id}/thumbnail`, `/download`, `/stream` | OS-generated thumbnail or original pinned/range-enabled content |
+
+Manifest cursors belong to a server and destination. Persist a page and its cursor together. If availability is false, keep the previous entries and cursor. For the first request of each sync, enable filesystem reconciliation. Pages within that sync may skip the rescan using `reconcile=false`.

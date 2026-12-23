@@ -1,22 +1,16 @@
 # Development roadmap
 
-## Phase 0 · Connectivity validation
+PocketDrive uses a local Android gallery and a Windows backup server over a network joined through operating system settings. The repository started with a Phase 0 connectivity proof of concept. It already provided pinned HTTPS, one-use pairing, per-device credentials, resumable chunks, SHA-256 verification and ranged downloads. The gallery, destination management and backup index are new work.
 
-**Software proof of concept built. Physical validation pending.** The initial workspace held only IDE settings. The development host has Windows 11 x64 and no detected physical WLAN or Bluetooth adapter. Android Debug Bridge listed zero handsets.
+| Phase | Migration order |
+| --- | --- |
+| 0 · QR connection | Replace radio negotiation and diagnostic screens with QR pairing and trusted reconnection. Reuse the HTTPS host, authentication, file-transfer and integrity checks. Preserve compatibility for the loopback transfer suite. |
+| 1 · Android gallery | Make the offline MediaStore gallery the landing page. Add albums, thumbnails, selection and a viewer. |
+| 2 · Backup index | Persist media metadata and status by server and destination, then reconcile against the server's paginated manifest. |
+| 3 · Manual backup | Add stable Windows destinations, media organization, upload queues, resume and backup controls. |
+| 4 · Automatic backup | Run eligible album backups when the trusted server is reachable, within Android background limits. |
+| 5 · Backup library | Add server-only browsing, streaming and verified restore. |
+| 6 · Free Up Space | Offer deletion only after fresh server verification and Android consent. |
+| 7 · Validation and builds | Run automated regressions, record physical acceptance independently, and publish the Android and Windows builds. |
 
-1. Research and host inventory are recorded in [connectivity](CONNECTIVITY.md) and [compatibility](COMPATIBILITY.md).
-2. The native diagnostic apps implement WinRT group-owner Wi-Fi Direct, the legacy AP, Android peer and local-only network requests, BLE beacon discovery, LAN discovery and manual address entry. The hardware procedure covers Windows Mobile Hotspot separately.
-3. The transport test uses a pinned certificate, one-time pairing code and device credential for HTTPS echo and test upload and download. Windows persists committed upload offsets across restarts.
-4. The Windows and Android builds and automated tests are recorded in [testing](TESTING.md). Run the physical matrix on a suitable Windows device and Android phone before closing the phase. Record results by hardware, driver and OS version.
-
-The gate is a reproducible router-free run covering discovery, pairing, echo, upload, download, SHA-256 equality, disconnect, reconnect, interrupted transfer recovery and a recorded cellular-retention outcome. LAN results are controls for isolating transfer failures.
-
-## Later phases
-
-| Phase | Status | Scope |
-| --- | --- | --- |
-| 1 · Core storage | Pending Phase 0 | Configured shares, volume identity, production pairing and permissions, browsing, upload and download |
-| 2 · Backup | Pending | Android source selection, incremental indexing, deduplication, retention, restore and crash recovery |
-| 3 · Automatic connectivity | Pending | Trusted-device reconnection, BLE-assisted negotiation, background backup and Windows tray/startup |
-| 4 · Advanced features | Pending | Preview and streaming, thumbnails, free-up-space, versioning, quotas and recycle bin |
-| 5 · Production readiness | Pending | Security review, hardware compatibility, benchmark regression suite, signed distribution and documentation |
+Phase 0 physical verification remains pending. Closing the phase requires a Windows computer and Android handset, including a router-free QR pairing and transfer run over an operating system hotspot. Record network topology, reconnect, interrupted transfer recovery and checksum verification in the [physical test procedure](TESTING.md). Track build and automated test results separately from physical outcomes.

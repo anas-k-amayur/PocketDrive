@@ -52,16 +52,5 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
-        <Style TargetType="TextBox">
-            <Setter Property="MinHeight" Value="34" />
-            <Setter Property="Padding" Value="8,4" />
-            <Setter Property="VerticalContentAlignment" Value="Center" />
-            <Setter Property="BorderBrush" Value="#A8B8C8" />
-        </Style>
-        <Style x:Key="Readout" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
-            <Setter Property="IsReadOnly" Value="True" />
-            <Setter Property="Background" Value="#F4F7FA" />
-            <Setter Property="FontFamily" Value="Consolas" />
-        </Style>
     </Application.Resources>
 </Application>

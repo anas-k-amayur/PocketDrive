@@ -4,7 +4,7 @@ using System.Net.Sockets;
 
 namespace PocketDrive.Connectivity;
 
-public sealed record LocalAddress(IPAddress Address, int InterfaceIndex, string InterfaceName, bool IsWiFiDirect)
+public sealed record LocalAddress(IPAddress Address, int InterfaceIndex, string InterfaceName)
 {
     public override string ToString() => $"{Address}  ·  {InterfaceName}";
 }
@@ -13,7 +13,7 @@ public static class LocalAddresses
 {
     public static IReadOnlyList<LocalAddress> GetAvailable()
     {
-        var result = new List<LocalAddress> { new(IPAddress.Loopback, 0, "This PC only", false) };
+        var result = new List<LocalAddress>();
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (adapter.OperationalStatus != OperationalStatus.Up ||
@@ -31,18 +31,22 @@ public static class LocalAddresses
                 {
                     continue;
                 }
-                var isWiFiDirect = adapter.Description.Contains("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase);
                 result.AddRange(properties.UnicastAddresses
                     .Where(item => item.Address.AddressFamily == AddressFamily.InterNetwork
+                        && item.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred
                         && IsLocalPeerAddress(item.Address))
-                    .Select(item => new LocalAddress(item.Address, ipv4.Index, adapter.Name, isWiFiDirect)));
+                    .Select(item => new LocalAddress(item.Address, ipv4.Index, adapter.Name)));
             }
             catch (NetworkInformationException)
             {
                 // The adapter may have disconnected while its IPv4 configuration was queried.
             }
         }
-        return result;
+        return result.OrderBy(item => item.Address.GetAddressBytes()[0] == 169)
+            .ThenBy(item => item.Address.ToString(), StringComparer.Ordinal)
+            .ThenBy(item => item.InterfaceIndex)
+            .DistinctBy(item => item.Address)
+            .ToArray();
     }
 
     public static bool IsLocalPeerAddress(IPAddress address)

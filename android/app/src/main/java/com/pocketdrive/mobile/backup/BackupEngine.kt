@@ -1,0 +1,258 @@
+package com.pocketdrive.mobile.backup
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import com.pocketdrive.mobile.connection.ConnectedServer
+import com.pocketdrive.mobile.gallery.LocalMedia
+import com.pocketdrive.mobile.gallery.MediaCatalog
+import com.pocketdrive.mobile.transport.ApiFailure
+import com.pocketdrive.mobile.transport.PocketDriveApi
+import com.pocketdrive.mobile.transport.hexDigest
+import org.json.JSONObject
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.UUID
+
+class BackupEngine(private val context: Context, val store: BackupStore) {
+    val catalog = MediaCatalog(context)
+
+    fun destination(session: ConnectedServer) = Destination(session.trusted.id, session.storage.getString("id"))
+
+    fun reconcile(session: ConnectedServer, media: List<LocalMedia>) {
+        store.index(media)
+        if (!session.storage.getBoolean("available")) return
+        val target = destination(session)
+        session.open().use { api ->
+            var revision = store.revision(target)
+            var reconcile = true
+            do {
+                val page = api.manifest(revision, reconcile)
+                if (page.getString("destinationId") != target.id || !page.getBoolean("available")) return
+                val entries = page.getJSONArray("entries")
+                val next = page.getLong("nextRevision")
+                val more = page.getBoolean("hasMore")
+                if (next < revision || more && next == revision) throw IOException("Invalid Windows manifest cursor.")
+                store.merge(target, List(entries.length()) { RemoteMedia.from(entries.getJSONObject(it)) }, next)
+                revision = next
+                reconcile = false
+            } while (more)
+        }
+        val records = store.records(target)
+        val verified = store.manifest(target).filter { it.state == "verified" }
+        val byKey = verified.groupBy { it.key }
+        val byHash = verified.groupBy { it.hash }
+        val knownSizes = verified.mapTo(hashSetOf()) { it.size }
+        for (item in media) {
+            val previous = records[item.key]
+            val signature = item.signature()
+            val known = byKey[item.key].orEmpty()
+            var hash = previous?.hash?.takeIf { previous.signature == signature }
+            if (hash == null && item.size in knownSizes) {
+                hash = runCatching { digest(item) }.getOrNull()
+            }
+            val match = hash?.let { byHash[it] }?.firstOrNull { it.key == item.key && it.size == item.size }
+                ?: hash?.let { byHash[it] }?.firstOrNull { it.size == item.size }
+            val row = when {
+                match != null -> BackupRecord(item.key, signature, hash, "backed_up", match.id,
+                    match.backedUp, match.verified, null, null, item.size, null)
+                previous?.signature == signature && previous.status in setOf("queued", "backing_up", "failed") -> continue
+                known.isNotEmpty() || previous?.remoteId != null && previous.signature != signature ->
+                    pending(item, "modified", hash).copy(backedAt = previous?.backedAt ?: 0)
+                previous != null -> pending(item, "not_backed_up", hash).copy(backedAt = previous.backedAt)
+                else -> continue
+            }
+            if (row != previous) store.save(target, row)
+        }
+    }
+
+    data class Progress(val name: String, val bytes: Long, val size: Long, val bytesPerSecond: Long)
+
+    fun queue(target: Destination, items: List<LocalMedia>, automatic: Boolean = false) {
+        val records = store.records(target)
+        for (item in items) {
+            val existing = records[item.key]?.takeIf { it.signature == item.signature() }
+            if (existing?.status == "backed_up") continue
+            val manualQueue = existing?.status in setOf("queued", "backing_up") && existing?.automatic == false
+            val row = (existing ?: pending(item, "queued")).copy(status = "queued", error = null,
+                automatic = automatic && !manualQueue)
+            if (row != existing) store.save(target, row)
+        }
+    }
+
+    fun uploadQueue(
+        session: ConnectedServer,
+        media: List<LocalMedia>,
+        paused: () -> Boolean,
+        allowAutomatic: (LocalMedia) -> Boolean,
+        update: (Progress?, BackupRecord) -> Unit,
+    ) {
+        val target = destination(session)
+        val records = store.records(target)
+        val pending = media.filter { records[it.key]?.status in setOf("queued", "backing_up") }
+        session.open().use { api ->
+            for (item in pending) {
+                if (paused()) return
+                var row = checkNotNull(records[item.key])
+                if (row.automatic && !allowAutomatic(item)) continue
+                if (row.signature != item.signature()) {
+                    row = pending(item, "queued").copy(automatic = row.automatic)
+                    store.save(target, row)
+                }
+                val isAutomatic = row.automatic
+                val interrupted = { paused() || isAutomatic && !allowAutomatic(item) }
+                try {
+                    val hash = row.hash ?: digest(item, interrupted)
+                    val operation = row.operation ?: UUID.randomUUID().toString()
+                    row = row.copy(hash = hash, status = "backing_up", operation = operation, error = null)
+                    store.save(target, row)
+                    val meta = JSONObject().put("key", item.key).put("name", item.name)
+                        .put("relativePath", item.relativePath).put("album", item.album).put("mimeType", item.mime)
+                        .put("capturedAt", item.capturedAt).put("modifiedAt", item.modifiedAt)
+                        .put("destinationId", target.id).put("operationId", operation)
+                    val status = api.create(item.size, hash, meta)
+                    row = row.copy(transfer = status.id, progress = status.receivedBytes)
+                    store.save(target, row)
+                    if (status.size != item.size || status.sha256 != hash ||
+                        status.state !in setOf("uploading", "complete")) throw IOException("Unexpected Windows transfer state.")
+                    if (status.state != "complete") {
+                        val start = System.nanoTime()
+                        update(Progress(item.name, row.progress, item.size, 0), row)
+                        val buffer = ByteArray(status.chunkSize)
+                        open(item).use { source ->
+                            skip(source, status.receivedBytes, buffer, interrupted)
+                            while (row.progress < item.size) {
+                                if (interrupted()) throw Paused()
+                                val count = minOf(buffer.size.toLong(), item.size - row.progress).toInt()
+                                read(source, buffer, count)
+                                val response = api.upload(status.id, row.progress / status.chunkSize, buffer, count)
+                                val offset = row.progress + count
+                                if (response.receivedBytes != offset || response.id != status.id ||
+                                    response.sha256 != hash) throw IOException("Windows returned an invalid upload offset.")
+                                row = row.copy(progress = offset)
+                                store.save(target, row)
+                                val elapsed = maxOf(0.001, (System.nanoTime() - start) / 1_000_000_000.0)
+                                update(Progress(item.name, offset, item.size,
+                                    ((offset - status.receivedBytes) / elapsed).toLong()), row)
+                            }
+                            if (source.read() != -1) throw IOException("This file changed during backup.")
+                        }
+                        if (interrupted()) throw Paused()
+                    }
+                    val complete = if (status.state == "complete") status else api.complete(status.id)
+                    if (complete.id != status.id || complete.sha256 != hash || complete.size != item.size ||
+                        complete.state != "complete") throw IOException("Windows could not confirm the completed backup.")
+                    val now = System.currentTimeMillis()
+                    row = row.copy(status = "backed_up", remoteId = complete.id,
+                        backedAt = now, verifiedAt = now, transfer = null, operation = null, progress = item.size)
+                    store.save(target, row)
+                } catch (_: Paused) {
+                    row = row.copy(status = "queued")
+                    store.save(target, row)
+                    return
+                } catch (error: Exception) {
+                    if (error is ApiFailure && error.status == 422) {
+                        runCatching { row.transfer?.let { api.cancel(it) } }
+                        store.clearHash(item)
+                        row = row.copy(hash = null, operation = null, transfer = null, progress = 0)
+                    }
+                    val retryable = error is java.net.SocketException || error is java.net.SocketTimeoutException ||
+                        error is ApiFailure && error.status in setOf(503, 507)
+                    row = row.copy(status = if (retryable) "queued" else "failed",
+                        error = error.message?.take(160) ?: "Backup failed.")
+                    store.save(target, row)
+                    if (retryable) throw error
+                } finally {
+                    update(null, row)
+                }
+            }
+        }
+    }
+
+    fun cancel(session: ConnectedServer) {
+        val target = destination(session)
+        session.open().use { api ->
+            for (row in store.records(target).values.filter { it.status in setOf("queued", "backing_up", "failed") }) {
+                if (row.transfer != null) {
+                    try {
+                        api.cancel(row.transfer)
+                    } catch (error: ApiFailure) {
+                        if (error.status !in setOf(404, 409)) throw error
+                    }
+                }
+                store.save(target, row.copy(status = "not_backed_up", operation = null, transfer = null,
+                    progress = 0, error = null))
+            }
+        }
+    }
+
+    fun digest(item: LocalMedia, paused: () -> Boolean = { false }, fresh: Boolean = false): String {
+        if (!fresh) store.hash(item)?.let { return it }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(128 * 1024)
+        var size = 0L
+        open(item).use { source ->
+            while (true) {
+                if (paused()) throw Paused()
+                val count = source.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+                size += count
+            }
+        }
+        if (size != item.size || catalog.find(item.key)?.signature() != item.signature()) {
+            throw IOException("This file changed or became unavailable during backup.")
+        }
+        return digest.digest().hexDigest().also { store.saveHash(item, it) }
+    }
+
+    private fun open(item: LocalMedia): InputStream {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            throw IOException("Allow access to media location metadata to back up original bytes.")
+        }
+        val resolver = context.contentResolver
+        val input = if (Build.VERSION.SDK_INT >= 31) {
+            val options = Bundle().apply { putBoolean(MediaStore.EXTRA_ACCEPT_ORIGINAL_MEDIA_FORMAT, true) }
+            resolver.openTypedAssetFileDescriptor(item.originalUri, "*/*", options)?.createInputStream()
+        } else resolver.openInputStream(item.originalUri)
+        return input ?: throw IOException("This media is unavailable.")
+    }
+
+    private fun skip(source: InputStream, count: Long, buffer: ByteArray, paused: () -> Boolean) {
+        var remaining = count
+        while (remaining > 0) {
+            if (paused()) throw Paused()
+            val skipped = source.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                val length = minOf(remaining, buffer.size.toLong()).toInt()
+                read(source, buffer, length)
+                remaining -= length
+            }
+        }
+    }
+
+    private fun read(source: InputStream, buffer: ByteArray, length: Int) {
+        var written = 0
+        while (written < length) {
+            val count = source.read(buffer, written, length - written)
+            if (count < 0) throw EOFException("This file changed during backup.")
+            written += count
+        }
+    }
+
+    private fun pending(item: LocalMedia, status: String, hash: String? = null) =
+        BackupRecord(item.key, item.signature(), hash, status, null, 0, 0, null, null, 0, null)
+
+    private class Paused : IOException()
+
+    companion object {
+        val operations = java.util.concurrent.locks.ReentrantLock()
+    }
+}

@@ -23,28 +23,36 @@ public partial class App : Application
     }
 }
 
-public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddress, int Port)
+public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddress, int Port, bool StartInTray)
 {
     public static DesktopOptions Parse(string[] args)
     {
         var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "PocketDrive", "Phase0");
-        var listenAddress = IPAddress.Loopback;
+        var listenAddress = IPAddress.Any;
         var port = 47821;
-        for (var index = 0; index < args.Length; index += 2)
+        var startInTray = false;
+        for (var index = 0; index < args.Length; index++)
         {
+            if (args[index] == "--tray")
+            {
+                startInTray = true;
+                continue;
+            }
             if (index + 1 == args.Length)
             {
                 throw new ArgumentException($"Missing value for {args[index]}.");
             }
-            var value = args[index + 1];
-            switch (args[index])
+            var option = args[index++];
+            var value = args[index];
+            switch (option)
             {
                 case "--data":
                     dataDirectory = Path.GetFullPath(value);
                     break;
                 case "--listen":
-                    if (!IPAddress.TryParse(value, out var address) || !LocalAddresses.IsLocalPeerAddress(address))
+                    if (!IPAddress.TryParse(value, out var address) ||
+                        (!IPAddress.Any.Equals(address) && !LocalAddresses.IsLocalPeerAddress(address)))
                     {
                         throw new ArgumentException("--listen requires an IPv4 address on a local PocketDrive interface.");
                     }
@@ -57,10 +65,10 @@ public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddres
                     }
                     break;
                 default:
-                    throw new ArgumentException($"Unknown option {args[index]}. Use --data, --listen or --port.");
+                    throw new ArgumentException($"Unknown option {option}. Use --data, --listen, --port or --tray.");
             }
         }
-        return new DesktopOptions(dataDirectory, listenAddress, port);
+        return new DesktopOptions(dataDirectory, listenAddress, port, startInTray);
     }
 
     public static bool TryGetPort(string value, out int port) =>

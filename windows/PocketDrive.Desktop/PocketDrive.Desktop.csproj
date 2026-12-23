@@ -3,16 +3,20 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyTitle>PocketDrive</AssemblyTitle>
     <Product>PocketDrive Desktop</Product>
-    <Description>Offline wireless storage connectivity proof of concept</Description>
+    <Description>Private photo and video backup server</Description>
     <Version>0.1.0</Version>
     <ApplicationIcon>PocketDrive.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
     <Resource Include="PocketDrive.ico" />
+    <PackageReference Include="QRCoder" Version="1.10.0" />
     <ProjectReference Include="../PocketDrive.Connectivity/PocketDrive.Connectivity.csproj" />
     <ProjectReference Include="../PocketDrive.Server/PocketDrive.Server.csproj" />
   </ItemGroup>

@@ -1,520 +1,741 @@
-package com.pocketdrive.mobile
+﻿package com.pocketdrive.mobile
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.RecoverableSecurityException
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Network
+import android.content.res.Configuration
+import android.database.ContentObserver
+import android.graphics.Typeface
 import android.net.Uri
-import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Build
 import android.os.Bundle
-import android.text.InputType
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
-import android.widget.Button
-import android.widget.EditText
+import android.view.WindowInsetsController
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
-import com.pocketdrive.mobile.connectivity.WirelessConnections
-import com.pocketdrive.mobile.connectivity.WirelessLink
-import com.pocketdrive.mobile.discovery.DiscoveredServer
-import com.pocketdrive.mobile.discovery.NearbyServers
-import com.pocketdrive.mobile.security.TrustedServer
-import com.pocketdrive.mobile.security.TrustedServers
-import com.pocketdrive.mobile.transfer.TestTransfers
-import com.pocketdrive.mobile.transport.DEFAULT_PORT
-import com.pocketdrive.mobile.transport.PocketDriveApi
-import com.pocketdrive.mobile.transport.normalizeFingerprint
-import com.pocketdrive.mobile.transport.parseEndpoint
-import com.pocketdrive.mobile.transport.validateTransferId
-import okhttp3.HttpUrl
-import java.io.File
-import java.net.Inet6Address
-import java.net.InetAddress
+import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.pocketdrive.mobile.gallery.GalleryColors
+import com.pocketdrive.mobile.gallery.GalleryGrid
+import com.pocketdrive.mobile.gallery.LocalMedia
+import com.pocketdrive.mobile.gallery.MediaCatalog
+import com.pocketdrive.mobile.gallery.MediaViewer
+import com.pocketdrive.mobile.gallery.Thumbnails
+import com.pocketdrive.mobile.gallery.dp
+import com.pocketdrive.mobile.gallery.rounded
 import java.util.concurrent.Executors
-import javax.net.ssl.SSLException
+import java.util.concurrent.Future
 
-@Suppress("DEPRECATION")
+@Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class MainActivity : Activity() {
-    private lateinit var content: LinearLayout
-    private lateinit var status: TextView
-    private lateinit var operation: TextView
-    private lateinit var route: TextView
-    private lateinit var directPeers: LinearLayout
-    private lateinit var localServers: LinearLayout
-    private lateinit var bleServers: TextView
-    private lateinit var address: EditText
-    private lateinit var fingerprint: EditText
-    private lateinit var pairingCode: EditText
-    private lateinit var message: EditText
-    private lateinit var transferId: EditText
-    private lateinit var source: TextView
-    private lateinit var saveDownload: Button
-    private lateinit var wireless: WirelessConnections
-    private lateinit var discovery: NearbyServers
-    private lateinit var trusted: TrustedServers
-    private lateinit var transfers: TestTransfers
+    private enum class Tab(val title: String) {
+        PHOTOS("Photos"), ALBUMS("Albums"), BACKUP("Backup"), SETTINGS("Settings"),
+    }
+    private enum class Filter(val title: String) {
+        ALL("All media"), PHOTOS("Photos only"), VIDEOS("Videos only"), BACKED("Backed up"),
+        UNBACKED("Not backed up"), PENDING("Pending backup"), FAILED("Failed backup"),
+    }
 
-    private val worker = Executors.newSingleThreadExecutor()
-    private val testButtons = mutableListOf<Button>()
-    private var busy = false
-    private var pendingPermissionAction: (() -> Unit)? = null
-    private var privateLink: WirelessLink? = null
-    private var localNetwork: Network? = null
-    private var pendingSourceFingerprint: String? = null
-    private var verifiedFile: File? = null
+    private lateinit var colors: GalleryColors
+    private lateinit var shell: FrameLayout
+    private lateinit var main: LinearLayout
+    private lateinit var body: FrameLayout
+    private lateinit var navigation: LinearLayout
+    private lateinit var thumbnails: Thumbnails
+    private lateinit var catalog: MediaCatalog
+    private lateinit var panel: BackupPanel
+    private lateinit var grid: RecyclerView
+    private lateinit var gridAdapter: GalleryGrid
+    private lateinit var gridLayout: GridLayoutManager
+    private lateinit var selectionBar: LinearLayout
+    private lateinit var permissionBar: LinearLayout
+    private lateinit var filters: LinearLayout
+    private lateinit var empty: TextView
+    private var albumAdapter: AlbumAdapter? = null
+    private var viewer: MediaViewer? = null
+    private var pendingDelete: Uri? = null
+    private var unregisterBackGesture: (() -> Unit)? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val queryWorker = Executors.newSingleThreadExecutor()
+    private var queryTask: Future<*>? = null
+    private var querySignal: CancellationSignal? = null
+    private var queryGeneration = 0
+    private var library = emptyList<LocalMedia>()
+    private var visible = emptyList<LocalMedia>()
+    private var scanning = false
+    private var readFailed = false
+    private var tab = Tab.PHOTOS
+    private var filter = Filter.ALL
+    private var album: Pair<String, String>? = null
+    private var columns = 3
+    private var destroyed = false
+    private val selected = linkedSetOf<String>()
+    private val preferences by lazy { getSharedPreferences("gallery_ui", MODE_PRIVATE) }
+    private val scheduledScan = Runnable { scan() }
+    private val refreshStatus = Runnable {
+        if (::panel.isInitialized && !destroyed) {
+            viewer?.updateDetails()
+            if (tab == Tab.PHOTOS) refreshPhotos()
+            else if (tab == Tab.ALBUMS) refreshAlbums()
+        }
+    }
+    private val mediaObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            handler.removeCallbacks(scheduledScan)
+            handler.postDelayed(scheduledScan, 400)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        trusted = TrustedServers(applicationContext)
-        transfers = TestTransfers(applicationContext)
-        pendingSourceFingerprint = savedInstanceState?.getString("pendingSourceFingerprint")
-        verifiedFile = savedInstanceState?.getString("verifiedFile")?.let(::File)?.takeIf { it.isFile }
-        wireless = WirelessConnections(this, ::setWirelessStatus, ::showPeers, ::selectPrivateLink)
-        discovery = NearbyServers(this, ::setWirelessStatus, ::showLocalServers) { ids ->
-            bleServers.text = ids.joinToString("\n") { "PocketDrive $it" }
-        }
-        buildScreen()
-        if (savedInstanceState == null) restoreTrustedServer() else {
-            address.setText(savedInstanceState.getString("address"))
-            fingerprint.setText(savedInstanceState.getString("fingerprint"))
-            transferId.setText(savedInstanceState.getString("transferId"))
-            showSource()
-        }
-    }
-
-    private fun buildScreen() {
-        val screen = ScrollView(this).apply { isFillViewport = true }
-        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        screen.addView(content)
-        screen.setOnApplyWindowInsetsListener { _, insets ->
+        colors = GalleryColors(this)
+        catalog = MediaCatalog(this)
+        thumbnails = Thumbnails(this)
+        columns = preferences.getInt("columns", 3).coerceIn(2, 6)
+        panel = BackupPanel(this)
+        val root = FrameLayout(this)
+        shell = root
+        shell.setBackgroundColor(colors.surface)
+        shell.setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                content.setPadding(dp(20) + safe.left, dp(16) + safe.top, dp(20) + safe.right, dp(24) + safe.bottom)
+                shell.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             } else {
-                content.setPadding(dp(20), dp(16), dp(20), dp(24))
+                shell.setPadding(
+                    insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                )
             }
             insets
         }
-        setContentView(screen)
-
-        heading("PocketDrive", 30f)
-        label("Wireless connectivity test")
-        status = label("Choose a wireless discovery method or enter the Windows address.").apply {
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        shell.addView(main, FrameLayout.LayoutParams(-1, -1))
+        val brand = label("PocketDrive", 26, bold = true).apply {
+            setPadding(dp(16), dp(12), dp(16), dp(4))
+            isAccessibilityHeading = true
         }
-        route = label("Connection method · Manual address")
-
-        heading("Wireless connection")
-        button("Find Wi-Fi Direct peers") { withPermissions(wifiPermissions()) { wireless.discoverDirect() } }
-        directPeers = column()
-        button("Join private access point") { showAccessPointDialog() }
-        button("Find local network servers") { discovery.discoverLocal() }
-        localServers = column()
-        button("Find nearby Bluetooth devices") { withPermissions(blePermissions()) { discovery.discoverBluetooth() } }
-        bleServers = label("")
-        button("Disconnect wireless link") {
-            localNetwork = null
-            wireless.disconnect()
+        main.addView(brand)
+        main.addView(panel.header, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(dp(12), 0, dp(12), dp(4))
+        })
+        body = FrameLayout(this)
+        main.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        navigation = LinearLayout(this).apply {
+            setBackgroundColor(colors.card)
+            setPadding(dp(5), dp(4), dp(5), dp(4))
         }
-        button("Check Android default network") { setWirelessStatus(wireless.defaultNetworkSummary()) }
-
-        heading("Server and pairing")
-        address = field("Server address", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        fingerprint = field("Certificate SHA-256", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        pairingCode = field("Pairing code", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        testButton("Pair") { pair() }
-        testButton("Check connection") { checkConnection() }
-        testButton("Forget pairing on this phone") {
-            val pin = normalizeFingerprint(fingerprint.value())
-            runTask("Removing saved pairing…") {
-                trusted.forget(pin)
-                onUi { setOperation("Pairing removed from Android.") }
-            }
+        main.addView(navigation, LinearLayout.LayoutParams(-1, -2))
+        setContentView(root)
+        showTab(Tab.PHOTOS)
+        panel.onChanged = {
+            handler.removeCallbacks(refreshStatus)
+            handler.postDelayed(refreshStatus, 160)
         }
-        heading("Message and file tests")
-        operation = label("Pair with Windows to run authenticated tests.").apply {
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            setTextIsSelectable(true)
-        }
-        message = field("Test message").apply { setText("Hello from PocketDrive Mobile") }
-        testButton("Send test message") { echo() }
-        testButton("Choose test file") { chooseSource() }
-        source = label("No test file selected.")
-        testButton("Upload / resume") { upload() }
-        transferId = field("Transfer ID", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        testButton("Download transfer") { download() }
-        saveDownload = testButton("Save verified download") { chooseExport() }.apply { isEnabled = verifiedFile != null }
-    }
-
-    private fun restoreTrustedServer() {
-        runTask("Checking for a saved pairing…") {
-            val record = trusted.last()
-            if (record == null) {
-                onUi { setOperation("Pair with Windows to run authenticated tests.") }
-                return@runTask
-            }
-            onUi {
-                address.setText(record.address)
-                fingerprint.setText(record.fingerprint)
-                transferId.setText(transfers.lastTransferId(record.fingerprint).orEmpty())
-                showSource()
-                setOperation("Saved pairing found. Rejoin the private link if needed, then check the connection.")
-            }
+        panel.start()
+        contentResolver.registerContentObserver(Uri.parse("content://${MediaStore.AUTHORITY}"), true, mediaObserver)
+        if (!hasLibraryAccess() && !preferences.getBoolean("asked_media", false)) {
+            handler.post { requestLibraryAccess() }
         }
     }
 
-    private fun showAccessPointDialog() {
-        withPermissions(wifiPermissions()) {
-            val inputs = LinearLayout(this).apply {
+    override fun onResume() {
+        super.onResume()
+        scan()
+        panel.resume()
+    }
+
+    override fun onPause() {
+        viewer?.pause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        panel.stop()
+        super.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (tab == Tab.PHOTOS) grid.post { refreshPhotos() }
+    }
+
+    private fun scan() {
+        if (destroyed) return
+        val generation = ++queryGeneration
+        querySignal?.cancel()
+        queryTask?.cancel(true)
+        scanning = true
+        readFailed = false
+        if (library.isEmpty() && tab == Tab.PHOTOS) refreshPhotos()
+        val signal = CancellationSignal()
+        querySignal = signal
+        queryTask = queryWorker.submit {
+            val result = runCatching { catalog.scan(signal) }
+            handler.post {
+                if (destroyed || generation != queryGeneration) return@post
+                scanning = false
+                readFailed = result.isFailure
+                library = result.getOrDefault(emptyList())
+                val keys = library.mapTo(hashSetOf()) { it.key }
+                selected.retainAll(keys)
+                if (viewer?.mediaKey?.let { it !in keys } == true) closeViewer()
+                onLibraryChanged()
+            }
+        }
+    }
+
+    private fun onLibraryChanged() {
+        if (tab == Tab.PHOTOS) {
+            refreshPermissions()
+            refreshPhotos()
+        } else if (tab == Tab.ALBUMS) refreshAlbums()
+    }
+
+    private fun showTab(next: Tab) {
+        if (tab != next) selected.clear()
+        tab = next
+        albumAdapter = null
+        body.removeAllViews()
+        navigation.removeAllViews()
+        for (entry in Tab.entries) {
+            val active = entry == tab
+            navigation.addView(action(entry.title, active) { showTab(entry) },
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        }
+        when (next) {
+            Tab.PHOTOS -> buildPhotos()
+            Tab.ALBUMS -> buildAlbums()
+            Tab.BACKUP -> body.addView(panel.dashboard(), FrameLayout.LayoutParams(-1, -1))
+            Tab.SETTINGS -> buildSettings()
+        }
+        updateBackGesture()
+    }
+
+    private fun buildPhotos() {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val galleryTitle = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), 0)
+            addView(label(album?.second ?: "Photos", 20, bold = true).apply { isAccessibilityHeading = true },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            if (album != null) addView(action("All photos") { album = null; showTab(Tab.PHOTOS) })
+            addView(action("Grid") { chooseDensity() }.apply { contentDescription = "Choose grid density" })
+        }
+        page.addView(galleryTitle)
+        permissionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        page.addView(permissionBar)
+        selectionBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(3))
+        }
+        page.addView(selectionBar)
+        val scroller = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(dp(10), dp(3), dp(10), dp(4))
+        }
+        filters = LinearLayout(this)
+        scroller.addView(filters)
+        page.addView(scroller)
+        grid = RecyclerView(this).apply { clipToPadding = false; setPadding(dp(2), 0, dp(2), dp(4)) }
+        gridAdapter = GalleryGrid(this, colors, thumbnails, panel::status, selected::contains,
+            open = { if (selected.isEmpty()) showViewer(it) else toggleSelection(it) }, select = ::toggleSelection)
+        gridLayout = GridLayoutManager(this, columns).apply {
+            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                override fun getSpanSize(position: Int) = if (gridAdapter.isHeading(position)) columns else 1
+            }
+        }
+        grid.layoutManager = gridLayout
+        grid.adapter = gridAdapter
+        grid.itemAnimator = null
+        enableGridPinch()
+        empty = label("", 15, secondary = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+        }
+        page.addView(FrameLayout(this).apply {
+            addView(grid, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-1, -1))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+        body.addView(page, FrameLayout.LayoutParams(-1, -1))
+        refreshPermissions()
+        refreshFilters()
+        refreshPhotos()
+        grid.post { if (tab == Tab.PHOTOS) refreshPhotos() }
+    }
+
+    private fun refreshPermissions() {
+        permissionBar.removeAllViews()
+        if (hasFullLibraryAccess()) return
+        val title = if (hasLibraryAccess()) "Manage accessible media" else "Allow photo and video access"
+        permissionBar.addView(action(title) { requestLibraryAccess() })
+    }
+
+    private fun refreshFilters() {
+        filters.removeAllViews()
+        for (choice in Filter.entries) filters.addView(
+            action(choice.title, choice == filter) {
+                filter = choice
+                refreshFilters()
+                refreshPhotos()
+                grid.scrollToPosition(0)
+            },
+            LinearLayout.LayoutParams(-2, dp(43)).apply { setMargins(dp(3), 0, dp(3), 0) },
+        )
+    }
+
+    private fun refreshPhotos() {
+        visible = if (album == null && filter == Filter.ALL) library else library.filter { media ->
+            if (album?.first?.let { it != media.albumKey } == true) return@filter false
+            when (filter) {
+                Filter.ALL -> true
+                Filter.PHOTOS -> !media.isVideo
+                Filter.VIDEOS -> media.isVideo
+                Filter.BACKED -> panel.status(media) == "backed_up"
+                Filter.UNBACKED -> panel.status(media) in setOf("not_backed_up", "modified")
+                Filter.PENDING -> panel.status(media) != "backed_up"
+                Filter.FAILED -> panel.status(media) == "failed"
+            }
+        }
+        val space = grid.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        gridAdapter.show(visible, ((space - dp(4)) / columns - dp(2)).coerceAtLeast(dp(32)))
+        empty.visibility = if (visible.isEmpty()) View.VISIBLE else View.GONE
+        empty.text = when {
+            !hasLibraryAccess() -> "Grant access to see photos and videos on this phone."
+            scanning -> "Loading photos and videos…"
+            readFailed -> "Media could not be read. Check Android permissions."
+            library.isEmpty() -> "No accessible photos or videos."
+            else -> "No media match this view."
+        }
+        refreshSelection()
+    }
+
+    private fun toggleSelection(item: LocalMedia) {
+        if (!selected.add(item.key)) selected.remove(item.key)
+        refreshSelection()
+        gridAdapter.refreshBadges()
+    }
+
+    private fun refreshSelection() {
+        updateBackGesture()
+        selectionBar.removeAllViews()
+        selectionBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+        if (selected.isEmpty()) return
+        selectionBar.addView(label("${selected.size} selected", 15, bold = true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        selectionBar.addView(action("Back Up", true) {
+            panel.backup(selected.toList())
+            clearSelection()
+        }.apply {
+            isEnabled = panel.canBackup()
+            if (!isEnabled) alpha = 0.45f
+        })
+        selectionBar.addView(action("Share") { share(library.filter { it.key in selected }); clearSelection() })
+        selectionBar.addView(action("Clear") { clearSelection() })
+    }
+
+    private fun clearSelection() {
+        selected.clear()
+        refreshSelection()
+        gridAdapter.refreshBadges()
+    }
+
+    private fun chooseDensity() {
+        val options = arrayOf("2 columns", "3 columns", "4 columns", "5 columns", "6 columns")
+        AlertDialog.Builder(this).setTitle("Grid density")
+            .setSingleChoiceItems(options, columns - 2) { dialog, index ->
+                changeDensity(index + 2)
+                dialog.dismiss()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun changeDensity(value: Int) {
+        columns = value.coerceIn(2, 6)
+        preferences.edit().putInt("columns", columns).apply()
+        if (tab == Tab.PHOTOS) {
+            gridLayout.spanCount = columns
+            refreshPhotos()
+        }
+    }
+
+    private fun enableGridPinch() {
+        val detector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            private var scale = 1f
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean { scale = 1f; return true }
+            override fun onScale(detector: ScaleGestureDetector): Boolean { scale *= detector.scaleFactor; return true }
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                when {
+                    scale < 0.80f && columns < 6 -> changeDensity(columns + 1)
+                    scale > 1.25f && columns > 2 -> changeDensity(columns - 1)
+                }
+            }
+        }).apply { isQuickScaleEnabled = false }
+        grid.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(view: RecyclerView, event: MotionEvent): Boolean {
+                detector.onTouchEvent(event)
+                return event.pointerCount > 1
+            }
+            override fun onTouchEvent(view: RecyclerView, event: MotionEvent) { detector.onTouchEvent(event) }
+        })
+    }
+
+    private fun buildAlbums() {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(label("Albums", 20, bold = true).apply {
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            isAccessibilityHeading = true
+        })
+        val list = RecyclerView(this).apply { layoutManager = LinearLayoutManager(this@MainActivity) }
+        val adapter = AlbumAdapter()
+        albumAdapter = adapter
+        list.adapter = adapter
+        list.itemAnimator = null
+        page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        body.addView(page, FrameLayout.LayoutParams(-1, -1))
+        refreshAlbums()
+    }
+
+    private fun refreshAlbums() {
+        val groups = library.groupBy { it.albumKey }.values
+        albumAdapter?.show(groups.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.first().album }))
+    }
+
+    private inner class AlbumAdapter : RecyclerView.Adapter<AlbumHolder>() {
+        private var albums: List<List<LocalMedia>> = emptyList()
+
+        fun show(groups: List<List<LocalMedia>>) { albums = groups; notifyDataSetChanged() }
+        override fun getItemCount(): Int = albums.size
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = AlbumHolder()
+        override fun onBindViewHolder(holder: AlbumHolder, position: Int) { holder.bind(albums[position]) }
+        override fun onViewRecycled(holder: AlbumHolder) { thumbnails.clear(holder.thumbnail) }
+    }
+
+    private inner class AlbumHolder : RecyclerView.ViewHolder(LinearLayout(this@MainActivity)) {
+        private val row = itemView as LinearLayout
+        val thumbnail = ImageView(this@MainActivity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(colors.inset, dp(8))
+            clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val name = label("", 16, bold = true)
+        private val counts = label("", 13, secondary = true)
+        private val auto = Switch(this@MainActivity).apply {
+            text = "Auto"
+            setTextColor(colors.secondary)
+        }
+
+        init {
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(12), dp(8), dp(12), dp(8))
+            row.layoutParams = RecyclerView.LayoutParams(-1, -2)
+            row.addView(thumbnail, LinearLayout.LayoutParams(dp(66), dp(66)))
+            row.addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), 0, dp(20), 0)
+                setPadding(dp(12), 0, dp(8), 0)
+                addView(name)
+                addView(counts)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(auto)
+        }
+
+        fun bind(items: List<LocalMedia>) {
+            val item = items.first()
+            name.text = item.album
+            val backed = items.count { panel.status(it) == "backed_up" }
+            counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending"
+            auto.setOnCheckedChangeListener(null)
+            auto.isChecked = panel.albumEnabled(item.albumKey)
+            auto.contentDescription = "Automatic backup for ${item.album}"
+            auto.setOnCheckedChangeListener { _, active -> panel.setAlbumEnabled(item.albumKey, active) }
+            row.setOnClickListener {
+                album = item.albumKey to item.album
+                filter = Filter.ALL
+                showTab(Tab.PHOTOS)
             }
-            val ssid = field("Windows SSID", parent = inputs)
-            val key = field("Windows Wi-Fi passphrase", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, inputs)
-            android.app.AlertDialog.Builder(this).setTitle("Join private access point")
-                .setView(inputs).setNegativeButton("Cancel", null).setPositiveButton("Request connection") { _, _ ->
-                    handle { wireless.joinAccessPoint(ssid.value(), key.text.toString()) }
-                }.show()
+            thumbnails.load(thumbnail, item, dp(100))
         }
     }
 
-    private fun showPeers(peers: List<WifiP2pDevice>) {
-        directPeers.removeAllViews()
-        for (peer in peers) {
-            button(peer.deviceName.takeIf { it.isNotBlank() } ?: peer.deviceAddress, directPeers) {
-                withPermissions(wifiPermissions()) { wireless.connectDirect(peer) }
-            }
+    private fun buildSettings() {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(12))
         }
-        if (peers.isNotEmpty()) setWirelessStatus("Wi-Fi Direct peers found. Select the Windows computer.")
-    }
-
-    private fun showLocalServers(servers: List<DiscoveredServer>) {
-        localServers.removeAllViews()
-        for (server in servers) {
-            val display = displayAddress(server.host, server.port)
-            button("${server.name} · $display", localServers) {
-                localNetwork = server.network
-                address.setText(display)
-                route.text = "Connection method · ${privateLink?.method ?: "Existing local network"}"
-                setWirelessStatus("Server address selected. Enter its Windows certificate SHA-256 to continue.")
-            }
+        val heading = label("Settings", 20, bold = true).apply {
+            setPadding(dp(2), dp(8), dp(2), dp(5))
+            isAccessibilityHeading = true
         }
-    }
-
-    private fun selectPrivateLink(link: WirelessLink?) {
-        privateLink = link
-        localNetwork = null
-        route.text = "Connection method · ${link?.method ?: "Manual address"}"
-        link?.host?.let { host ->
-            if (host is Inet6Address && host.isLinkLocalAddress) {
-                setWirelessStatus("Android reported a scoped IPv6 address. Use the Windows IPv4 address if available.")
-            } else {
-                val port = runCatching { parseEndpoint(address.value()).port }.getOrDefault(DEFAULT_PORT)
-                address.setText(displayAddress(host, port))
-            }
-        }
-    }
-
-    private fun displayAddress(host: InetAddress, port: Int): String {
-        val hostAddress = requireNotNull(host.hostAddress) { "Android returned an empty Windows address." }
-        return if (host is Inet6Address) "[${hostAddress.substringBefore('%')}]:$port" else "$hostAddress:$port"
-    }
-
-    private fun pair() {
-        val connection = options()
-        val code = pairingCode.value()
-        require(code.matches(Regex("[0-9a-fA-F]{24}"))) { "Enter the 24-character pairing code shown on Windows." }
-        val name = "Android ${Build.MODEL}".take(80)
-        runTask("Authenticating the Windows certificate and pairing…") {
-            connection.open().use { api ->
-                val result = api.pair(code, name)
-                trusted.save(TrustedServer(connection.fingerprint, connection.address.toString(), result.token))
-                onUi {
-                    pairingCode.text.clear()
-                    showSource()
-                    transferId.setText(transfers.lastTransferId(connection.fingerprint).orEmpty())
-                    setOperation("Paired with Windows. Android device ID ${result.deviceId}.")
+        page.addView(heading)
+        page.addView(action("Gallery grid density") { chooseDensity() })
+        page.addView(action("Manage media permissions") {
+            if (hasFullLibraryAccess()) openPermissionSettings() else requestLibraryAccess()
+        })
+        if (!granted(Manifest.permission.ACCESS_MEDIA_LOCATION)) {
+            page.addView(action("Allow original media metadata") {
+                val permission = Manifest.permission.ACCESS_MEDIA_LOCATION
+                if (preferences.getBoolean("asked_original", false) &&
+                    !shouldShowRequestPermissionRationale(permission)) {
+                    openPermissionSettings()
+                } else {
+                    preferences.edit().putBoolean("asked_original", true).apply()
+                    requestPermissions(arrayOf(permission), REQUEST_ORIGINAL)
                 }
-            }
+            })
+        }
+        page.addView(panel.settings(), LinearLayout.LayoutParams(-1, -2))
+        body.addView(ScrollView(this).apply { addView(page) }, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun showViewer(item: LocalMedia) {
+        val index = visible.indexOfFirst { it.key == item.key }
+        if (index < 0) return
+        val opened = MediaViewer(this, visible, index, panel::status, panel::backupDetails, panel::canBackup,
+            { panel.backup(listOf(it.key)) }, { share(listOf(it)) }, ::deleteLocal, ::closeViewer)
+        viewer = opened
+        main.visibility = View.GONE
+        shell.addView(opened.view, FrameLayout.LayoutParams(-1, -1))
+        lightSystemBars(false)
+        updateBackGesture()
+    }
+
+    private fun closeViewer() {
+        val opened = viewer ?: return
+        opened.close()
+        shell.removeView(opened.view)
+        viewer = null
+        main.visibility = View.VISIBLE
+        lightSystemBars(!colors.dark)
+        updateBackGesture()
+    }
+
+    private fun lightSystemBars(light: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
+        } else {
+            val mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            val current = window.decorView.systemUiVisibility
+            window.decorView.systemUiVisibility = if (light) current or mask else current and mask.inv()
         }
     }
 
-    private fun checkConnection() {
-        val connection = options()
-        runTask("Checking the pinned HTTPS connection…") {
-            val token = trusted.load(connection.fingerprint)?.token
-            connection.open(token).use { api ->
-                check(api.health() == "ok") { "Windows returned an unexpected health status." }
-                val detail = if (token == null) "Pair to send messages and files." else {
-                    check(api.echo("PocketDrive connection check") == "PocketDrive connection check") {
-                        "Windows returned an unexpected echo response."
+    private fun share(items: List<LocalMedia>) {
+        if (items.isEmpty()) return
+        val type = when {
+            items.all { it.isVideo } -> "video/*"
+            items.none { it.isVideo } -> "image/*"
+            else -> "*/*"
+        }
+        try {
+            val uris = ArrayList(items.map { it.uri })
+            val clip = ClipData.newUri(contentResolver, "PocketDrive media", uris.first())
+            uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+            val intent = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+                setType(type)
+                if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris.first())
+                else putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share media"))
+        } catch (_: RuntimeException) {
+            Toast.makeText(this, "Android could not share these files. Check media access or try a smaller selection.",
+                Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun deleteLocal(item: LocalMedia) {
+        AlertDialog.Builder(this).setTitle("Delete local copy?")
+            .setMessage("Remove ${item.name} from this phone. Any Windows backup will remain on its destination.")
+            .setNegativeButton("Cancel", null).setPositiveButton("Delete") { _, _ ->
+                try {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        val request = MediaStore.createDeleteRequest(contentResolver, listOf(item.uri))
+                        startIntentSenderForResult(request.intentSender, REQUEST_DELETE, null, 0, 0, 0)
+                    } else {
+                        deleteOnce(item.uri)
                     }
-                    "Trusted pairing authenticated."
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Android could not remove this media.", Toast.LENGTH_SHORT).show()
                 }
-                if (token != null) trusted.save(TrustedServer(connection.fingerprint, connection.address.toString(), token))
-                onUi { setOperation("Connected to Windows over pinned HTTPS. $detail") }
-            }
+            }.show()
+    }
+
+    private fun deleteOnce(uri: Uri) {
+        try {
+            if (contentResolver.delete(uri, null, null) > 0) { closeViewer(); scan() }
+        } catch (consent: RecoverableSecurityException) {
+            pendingDelete = uri
+            startIntentSenderForResult(consent.userAction.actionIntent.intentSender,
+                REQUEST_LEGACY_DELETE, null, 0, 0, 0)
         }
     }
 
-    private fun echo() {
-        val connection = options()
-        val text = message.value()
-        require(text.isNotEmpty() && text.length <= 256) { "Enter a test message up to 256 characters." }
-        runTask("Sending the test message…") {
-            val echoed = useTrusted(connection) { it.echo(text) }
-            check(echoed == text) { "Windows echo did not match the test message." }
-            onUi { setOperation("Windows replied: $echoed") }
-        }
+    private fun granted(permission: String): Boolean = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasFullLibraryAccess(): Boolean = if (Build.VERSION.SDK_INT >= 33) {
+        granted(Manifest.permission.READ_MEDIA_IMAGES) && granted(Manifest.permission.READ_MEDIA_VIDEO)
+    } else granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+
+    private fun hasSelectedMediaAccess(): Boolean =
+        Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+
+    private fun hasLibraryAccess(): Boolean = when {
+        hasSelectedMediaAccess() -> true
+        Build.VERSION.SDK_INT >= 33 -> granted(Manifest.permission.READ_MEDIA_IMAGES) || granted(Manifest.permission.READ_MEDIA_VIDEO)
+        else -> hasFullLibraryAccess()
     }
 
-    private fun chooseSource() {
-        pendingSourceFingerprint = normalizeFingerprint(fingerprint.value())
-        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    private fun requestLibraryAccess() {
+        if (hasFullLibraryAccess()) {
+            Toast.makeText(this, "All photos and videos are accessible.", Toast.LENGTH_SHORT).show()
+            return
         }
-        startActivityForResult(picker, PICK_SOURCE)
+        val permissions = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        if (!hasSelectedMediaAccess() && preferences.getBoolean("asked_media", false) &&
+            permissions.filterNot(::granted).none(::shouldShowRequestPermissionRationale)) {
+            openPermissionSettings()
+            return
+        }
+        preferences.edit().putBoolean("asked_media", true).apply()
+        requestPermissions(permissions, REQUEST_LIBRARY)
     }
 
-    private fun showSource() {
-        val pin = runCatching { normalizeFingerprint(fingerprint.value()) }.getOrNull()
-        val uri = pin?.let(transfers::selected)
-        source.text = if (uri == null) "No test file selected." else "Test file selected through Android’s document picker."
+    private fun openPermissionSettings() {
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     }
 
-    private fun upload() {
-        val connection = options()
-        val file = transfers.selected(connection.fingerprint) ?: error("Choose a test file first.")
-        runTask("Preparing the test upload…") {
-            val result = useTrusted(connection) { api ->
-                transfers.upload(api, connection.fingerprint, file) { onUi { setOperation(it) } }
-            }
-            onUi {
-                transferId.setText(result.id)
-                setOperation("Upload verified on Windows.\nTransfer ${result.id}\nSHA-256 ${result.sha256}")
-            }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        when (requestCode) {
+            REQUEST_LIBRARY -> scan()
+            REQUEST_ORIGINAL -> if (tab == Tab.SETTINGS) showTab(Tab.SETTINGS)
+            else -> panel.onPermissionResult(requestCode, results)
         }
-    }
-
-    private fun download() {
-        val connection = options()
-        val id = validateTransferId(transferId.value())
-        runTask("Preparing the test download…") {
-            val file = useTrusted(connection) { api ->
-                transfers.download(api, id, connection.fingerprint) { onUi { setOperation(it) } }
-            }
-            onUi {
-                verifiedFile = file
-                setOperation("Download SHA-256 verified. Save it with the Android file picker.")
-            }
-        }
-    }
-
-    private fun chooseExport() {
-        val file = verifiedFile ?: error("Download and verify a transfer first.")
-        val picker = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, "PocketDrive-${file.name.substringBefore('-')}.bin")
-        }
-        startActivityForResult(picker, SAVE_DOWNLOAD)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        val uri = if (resultCode == RESULT_OK) data?.data else null
         when (requestCode) {
-            PICK_SOURCE -> {
-                val pin = pendingSourceFingerprint
-                pendingSourceFingerprint = null
-                if (uri == null || pin == null) return
-                handle {
-                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    val previous = transfers.selected(pin)
-                    transfers.select(pin, uri)
-                    if (previous != null && previous != uri && !transfers.isSelected(previous)) {
-                        runCatching { contentResolver.releasePersistableUriPermission(previous, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                    }
-                    showSource()
-                    setOperation("Test file ready for upload.")
+            REQUEST_DELETE -> if (resultCode == RESULT_OK) { closeViewer(); scan() }
+            REQUEST_LEGACY_DELETE -> {
+                val uri = pendingDelete
+                pendingDelete = null
+                if (resultCode == RESULT_OK && uri != null) {
+                    runCatching { contentResolver.delete(uri, null, null) }
+                    closeViewer()
+                    scan()
                 }
             }
-            SAVE_DOWNLOAD -> {
-                val file = verifiedFile
-                if (uri == null || file == null) return
-                runTask("Saving the verified file…") {
-                    transfers.export(file, uri)
-                    onUi { setOperation("Verified download saved.") }
-                }
+            else -> panel.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    private fun hasGalleryBack(): Boolean =
+        viewer != null || selected.isNotEmpty() || album != null || tab != Tab.PHOTOS
+
+    private fun updateBackGesture() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (hasGalleryBack()) {
+            if (unregisterBackGesture == null) {
+                val dispatcher = onBackInvokedDispatcher
+                val callback = OnBackInvokedCallback { galleryBack() }
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+                unregisterBackGesture = { dispatcher.unregisterOnBackInvokedCallback(callback) }
             }
-        }
-    }
-
-    private fun options() = ConnectionOptions(
-        parseEndpoint(address.value()), normalizeFingerprint(fingerprint.value()), privateLink?.network ?: localNetwork,
-    )
-
-    private fun <T> useTrusted(options: ConnectionOptions, action: (PocketDriveApi) -> T): T {
-        val token = trusted.load(options.fingerprint)?.token
-            ?: error("Pair with Windows before using authenticated tests.")
-        return options.open(token).use(action)
-    }
-
-    private fun runTask(initial: String, task: () -> Unit) {
-        check(!busy) { "Wait for the current test to finish." }
-        busy = true
-        toggleTestButtons()
-        setOperation(initial)
-        worker.execute {
-            try {
-                task()
-            } catch (error: Exception) {
-                onUi { setOperation(errorMessage(error)) }
-            } finally {
-                onUi {
-                    busy = false
-                    toggleTestButtons()
-                }
-            }
-        }
-    }
-
-    private fun toggleTestButtons() {
-        testButtons.forEach { it.isEnabled = !busy }
-        saveDownload.isEnabled = !busy && verifiedFile != null
-    }
-
-    private fun onUi(action: () -> Unit) = runOnUiThread { if (!isDestroyed && !isFinishing) action() }
-
-    private fun handle(action: () -> Unit) {
-        try {
-            action()
-        } catch (error: Exception) {
-            setOperation(errorMessage(error))
-        }
-    }
-
-    private fun errorMessage(error: Exception): String = when (error) {
-        is SSLException -> "HTTPS verification failed. Compare the certificate SHA-256 with the Windows display."
-        is java.net.SocketTimeoutException -> "The connection timed out. Check Wi-Fi, Windows Firewall, and the server address."
-        is java.net.ConnectException -> "Windows is unreachable at that address. Check Wi-Fi, the server, and its port."
-        is SecurityException -> "Android denied access. Check nearby-device permissions or choose the test file again."
-        is org.json.JSONException -> "Windows returned a response the PocketDrive test client could not read."
-        else -> error.localizedMessage ?: "PocketDrive could not complete this test."
-    }
-
-    private fun wifiPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 33) {
-        arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-    } else {
-        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-    }
-
-    private fun blePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) {
-        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-    } else wifiPermissions()
-
-    private fun withPermissions(permissions: Array<String>, action: () -> Unit) {
-        val needed = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (needed.isEmpty()) handle(action) else {
-            pendingPermissionAction = action
-            requestPermissions(needed.toTypedArray(), NEARBY_PERMISSION)
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != NEARBY_PERMISSION) return
-        val action = pendingPermissionAction
-        pendingPermissionAction = null
-        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-            action?.let(::handle)
         } else {
-            setWirelessStatus("Android did not grant the required nearby-device or precise location permission.")
+            unregisterBackGesture?.invoke()
+            unregisterBackGesture = null
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putString("address", address.value())
-        outState.putString("fingerprint", fingerprint.value())
-        outState.putString("transferId", transferId.value())
-        outState.putString("pendingSourceFingerprint", pendingSourceFingerprint)
-        outState.putString("verifiedFile", verifiedFile?.absolutePath)
+    private fun galleryBack() {
+        when {
+            viewer != null -> closeViewer()
+            tab == Tab.PHOTOS && selected.isNotEmpty() -> clearSelection()
+            tab == Tab.PHOTOS && album != null -> { album = null; showTab(Tab.ALBUMS) }
+            tab != Tab.PHOTOS -> { album = null; showTab(Tab.PHOTOS) }
+        }
+    }
+
+    // Android 13+ delegates custom back handling through OnBackInvokedDispatcher.
+    @SuppressLint("GestureBackNavigation")
+    override fun onBackPressed() {
+        if (hasGalleryBack()) galleryBack() else super.onBackPressed()
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
-        discovery.close()
-        wireless.close()
+        destroyed = true
+        unregisterBackGesture?.invoke()
+        contentResolver.unregisterContentObserver(mediaObserver)
+        handler.removeCallbacksAndMessages(null)
+        querySignal?.cancel()
+        queryTask?.cancel(true)
+        queryWorker.shutdownNow()
+        viewer?.close()
+        panel.close()
+        thumbnails.close()
         super.onDestroy()
     }
 
-    private fun setWirelessStatus(text: String) { status.text = text }
-
-    private fun setOperation(text: String) { operation.text = text }
-
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-
-    private fun column() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        content.addView(this)
-    }
-
-    private fun heading(text: String, size: Float = 21f) = label(text).apply {
-        textSize = size
-        setPadding(0, dp(15), 0, dp(4))
-        isAccessibilityHeading = true
-    }
-
-    private fun label(value: String) = TextView(this).apply {
-        text = value
-        textSize = 15f
-        setPadding(0, dp(4), 0, dp(4))
-        content.addView(this)
-    }
-
-    private fun field(
-        label: String,
-        input: Int = InputType.TYPE_CLASS_TEXT,
-        parent: LinearLayout = content,
-    ): EditText = EditText(this).apply {
-        id = View.generateViewId()
-        setSingleLine(true)
-        inputType = input
-        isSaveEnabled = false
-        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        val inputId = id
-        val caption = TextView(this@MainActivity).apply {
-            text = label
-            labelFor = inputId
+    private fun label(text: String, size: Int, bold: Boolean = false, secondary: Boolean = false) =
+        TextView(this).apply {
+            this.text = text
+            textSize = size.toFloat()
+            setTextColor(if (secondary) colors.secondary else colors.text)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
         }
-        parent.addView(caption)
-        parent.addView(this)
+
+    private fun action(title: String, active: Boolean = false, click: () -> Unit) = label(title, 13, bold = active).apply {
+        gravity = Gravity.CENTER
+        minHeight = dp(44)
+        setPadding(dp(10), 0, dp(10), 0)
+        setTextColor(if (active) colors.accent else colors.text)
+        background = rounded(if (active) colors.selected else colors.inset, dp(12))
+        isFocusable = true
+        setOnClickListener { click() }
     }
 
-    private fun button(text: String, parent: LinearLayout = content, action: () -> Unit) = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        setOnClickListener { handle(action) }
-        parent.addView(this)
-    }
-
-    private fun testButton(text: String, action: () -> Unit) = button(text, action = action).also { testButtons.add(it) }
-
-    private fun EditText.value(): String = text.toString().trim()
-
-    private data class ConnectionOptions(val address: HttpUrl, val fingerprint: String, val network: Network?) {
-        fun open(token: String? = null) = PocketDriveApi(address, fingerprint, network, token)
-    }
-
-    companion object {
-        private const val NEARBY_PERMISSION = 200
-        private const val PICK_SOURCE = 201
-        private const val SAVE_DOWNLOAD = 202
+    private companion object {
+        const val REQUEST_LIBRARY = 1200
+        const val REQUEST_ORIGINAL = 1201
+        const val REQUEST_DELETE = 1202
+        const val REQUEST_LEGACY_DELETE = 1203
     }
 }

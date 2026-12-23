@@ -1,9 +1,7 @@
-# Phase 0 security
+# Security
 
-- Confirm the Windows screen's full SHA-256 leaf certificate fingerprint on Android. The client validates the pinned certificate and its validity period before sending any pairing code or bearer token. Discovery addresses only help find an endpoint.
-- Windows generates a 96-bit pairing code with system cryptographic randomness. It accepts the latest code once within five minutes and limits attempts. Device credentials use 256-bit random bearer tokens. Windows keeps SHA-256 token digests and protects the certificate private key with current-user DPAPI. Android encrypts remembered credentials with an Android Keystore key.
-- Kestrel uses one selected private, link-local or loopback IPv4 address. The desktop starts on loopback by default. Follow the [physical test procedure](TESTING.md) for an interface-scoped Windows Firewall rule if needed.
-- Transfers are scoped to their authenticated owner and use generated names in a dedicated fixed-volume test directory. The server rejects reparse paths in that directory, checks storage reserve, limits test jobs and verifies uploads before completion.
-- Android disables app backup and excludes its private files and preferences from cloud backup and device-to-device extraction rules. [Android Auto Backup rules](https://developer.android.com/identity/data/autobackup)
+The desktop QR code is the trust bootstrap. Scan it directly from the PC you intend to pair. It contains a short-lived, one-use random token and the SHA-256 fingerprint of that server's TLS certificate. The Android client verifies the exact certificate and server ID before transmitting a token and checks the same identity during trusted reconnection.
 
-Use a state directory controlled by the Windows account running PocketDrive. A local process with access to the directory can read verified test files and alter transfer metadata. Keep the development build and its test state on devices you control. Review the [known limitations](KNOWN_LIMITATIONS.md) before using a physical test setup.
+Windows stores its certificate in private app state and protects the private material with Windows DPAPI. It stores only a hash of each paired device bearer token. Android encrypts saved bearer tokens using a key in Android Keystore. Revoke credentials in Windows when a paired phone is no longer trusted. The API restricts media, manifests and transfers to their authenticated owners.
+
+Files are staged on the destination and checked with SHA-256 before finalization. Free Up Space requires a live backup integrity check and Android deletion consent. The server never deletes a Windows backup in response to a mobile deletion.

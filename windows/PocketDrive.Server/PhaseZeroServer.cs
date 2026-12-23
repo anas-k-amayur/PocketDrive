@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -18,10 +19,13 @@ namespace PocketDrive.Server;
 [SupportedOSPlatform("windows")]
 public sealed class PhaseZeroServer : IAsyncDisposable
 {
+    public const int ProtocolVersion = 1;
     private readonly WebApplication app;
     private readonly LocalState state;
     private readonly Pairing pairing;
     private readonly X509Certificate2 certificate;
+    private readonly MediaBackups media;
+    private readonly Transfers transfers;
     private readonly FixedWindowRateLimiter pairingLimit = RateLimiter(12);
     private readonly FixedWindowRateLimiter rejectedAuthLimit = RateLimiter(60);
 
@@ -32,6 +36,8 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         this.state = state;
         this.pairing = pairing;
         this.certificate = certificate;
+        media = new MediaBackups(state, new StorageDestination(state));
+        transfers = new Transfers(state, media);
         ServerId = serverId.ToString("D");
         ListenAddress = listenAddress;
         CertificateFingerprint = Convert.ToHexStringLower(certificate.GetCertHash(HashAlgorithmName.SHA256));
@@ -39,18 +45,34 @@ public sealed class PhaseZeroServer : IAsyncDisposable
 
     public string CertificateFingerprint { get; }
     public string ServerId { get; }
+    public string ServerName { get; } = Environment.MachineName;
     public int Port { get; private set; }
     public IPAddress ListenAddress { get; }
     public string DataDirectory => state.DirectoryPath;
+    public BackupStorage GetStorage() => media.Destinations.Current().Storage;
+    public Func<string, CancellationToken, Task<BackupThumbnail?>>? ThumbnailProvider { get; set; }
+    public void ConfigureStorage(string folder) => media.Destinations.Configure(folder);
+    public bool GetBackupDateGrouping(Guid destinationId) => media.Destinations.GroupsByDate(destinationId);
+    public void SetBackupDateGrouping(Guid destinationId, bool groupByDate) =>
+        media.Destinations.ConfigureDateGrouping(destinationId, groupByDate);
+    public BackupActivity GetBackupActivity() => new(transfers.ActiveCount, media.Recent());
+    public event Action<BackupHistoryItem> BackupFinished
+    {
+        add => transfers.BackupFinished += value;
+        remove => transfers.BackupFinished -= value;
+    }
     public int DeviceCount => pairing.DeviceCount;
-    public string CreatePairingCode() => pairing.CreateCode();
+    public string CreatePairingCode() => CreatePairingSession().Token;
+    public PairingSession CreatePairingSession() => pairing.CreateSession();
+    public bool HasActivePairingSession => pairing.HasActiveSession;
+    public IReadOnlyList<TrustedDevice> GetTrustedDevices() => pairing.GetTrustedDevices();
     public int RevokeAllDevices() => pairing.RevokeAll();
 
     public static async Task<PhaseZeroServer> StartAsync(string stateDirectory, IPAddress listenAddress, int port,
         CancellationToken cancellationToken = default)
     {
-        if (!IsLocalV4(listenAddress) || port is < 0 or > 65535)
-            throw new ArgumentException("Use a specific private, link-local or loopback IPv4 address and a valid TCP port.");
+        if ((!IPAddress.Any.Equals(listenAddress) && !IsLocalV4(listenAddress)) || port is < 0 or > 65535)
+            throw new ArgumentException("Use a private, link-local or loopback IPv4 address, or bind local IPv4 automatically.");
 
         var localState = new LocalState(stateDirectory);
         X509Certificate2? identity = null;
@@ -89,13 +111,22 @@ public sealed class PhaseZeroServer : IAsyncDisposable
                 options.Listen(listenAddress, port, endpoint =>
                 {
                     endpoint.Protocols = HttpProtocols.Http1;
+                    // The wildcard binding follows Windows interface changes. Gate both socket addresses before TLS.
+                    endpoint.Use(next => connection =>
+                    {
+                        if (connection.LocalEndPoint is IPEndPoint local && IsLocalV4(local.Address) &&
+                            connection.RemoteEndPoint is IPEndPoint remote && IsLocalV4(remote.Address))
+                            return next(connection);
+                        connection.Abort();
+                        return Task.CompletedTask;
+                    });
                     endpoint.UseHttps(identity);
                 });
             });
 
             var app = builder.Build();
             server = new PhaseZeroServer(app, localState, paired, identity, serverIdentity.Id, listenAddress);
-            server.MapEndpoints(new Transfers(localState));
+            server.MapEndpoints();
             await app.StartAsync(cancellationToken);
             server.Port = new Uri(app.Urls.Single()).Port;
             return server;
@@ -113,7 +144,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         }
     }
 
-    private void MapEndpoints(Transfers transfers)
+    private void MapEndpoints()
     {
         app.UseExceptionHandler(handler => handler.Run(context =>
         {
@@ -130,7 +161,13 @@ public sealed class PhaseZeroServer : IAsyncDisposable
 
         var api = app.MapGroup("/api/v1");
         api.MapGet("/server/health", () => Results.Ok(new { status = "ok" }));
-        api.MapGet("/server/info", () => Results.Ok(new { serverId = ServerId, name = "PocketDrive", phase = 0 }));
+        api.MapGet("/server/info", () => Results.Ok(new
+        {
+            serverId = ServerId,
+            name = ServerName,
+            protocolVersion = ProtocolVersion,
+            phase = 0
+        }));
         api.MapPost("/pairing/verify", async (HttpContext context) =>
         {
             using var lease = pairingLimit.AttemptAcquire();
@@ -172,10 +209,10 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         });
         trusted.MapPost("/transfers", async (HttpContext context) =>
         {
-            LimitJsonBody(context);
+            LimitJsonBody(context, 16 * 1024);
             var request = await context.Request.ReadFromJsonAsync<TransferRequest>(context.RequestAborted);
             return request?.Size is long size
-                ? transfers.Create(Owner(context), size, request.Sha256)
+                ? await transfers.Create(Owner(context), size, request.Sha256, request.Media, context.RequestAborted)
                 : Results.Problem(statusCode: 400, title: "Specify the file size and SHA-256 digest.");
         });
         trusted.MapGet("/transfers/{id:guid}", (Guid id, HttpContext context) =>
@@ -188,14 +225,34 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             transfers.Download(Owner(context), id, context.RequestAborted));
         trusted.MapPost("/transfers/{id:guid}/cancel", (Guid id, HttpContext context) =>
             transfers.Cancel(Owner(context), id, context.RequestAborted));
+        trusted.MapGet("/storage", () => Results.Ok(GetStorage()));
+        trusted.MapGet("/backup/status", (HttpContext context) => media.Status(Owner(context)));
+        trusted.MapGet("/backup/history", (HttpContext context) => media.History(Owner(context)));
+        trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile) =>
+            media.Manifest(Owner(context), after ?? 0, limit ?? 250, includeMissing: true, reconcile ?? true, context.RequestAborted));
+        trusted.MapPost("/backup/verify", async (HttpContext context) =>
+        {
+            LimitJsonBody(context);
+            var request = await context.Request.ReadFromJsonAsync<VerifyRequest>(context.RequestAborted);
+            return request is null || request.Id == Guid.Empty || request.DestinationId == Guid.Empty
+                ? Results.Problem(statusCode: 400, title: "Specify the file and destination identifiers.")
+                : await media.Verify(Owner(context), request.Id, request.DestinationId, context.RequestAborted);
+        });
+        trusted.MapGet("/media", (HttpContext context, long? after, int? limit) =>
+            media.Manifest(Owner(context), after ?? 0, limit ?? 250, includeMissing: false, reconcile: !after.HasValue || after == 0,
+                context.RequestAborted));
+        trusted.MapGet("/media/{id:guid}/download", (Guid id, HttpContext context) => media.Download(Owner(context), id, attachment: true));
+        trusted.MapGet("/media/{id:guid}/stream", (Guid id, HttpContext context) => media.Download(Owner(context), id, attachment: false));
+        trusted.MapGet("/media/{id:guid}/thumbnail", (Guid id, HttpContext context) =>
+            media.Thumbnail(Owner(context), id, ThumbnailProvider, context.RequestAborted));
         app.MapFallback(() => Results.Problem(statusCode: 404, title: "Endpoint unavailable."));
     }
 
-    private static void LimitJsonBody(HttpContext context)
+    private static void LimitJsonBody(HttpContext context, int maxBytes = 4096)
     {
         var feature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
         if (feature is { IsReadOnly: false })
-            feature.MaxRequestBodySize = 4096;
+            feature.MaxRequestBodySize = maxBytes;
         if (!context.Request.HasJsonContentType())
             throw new BadHttpRequestException("Expected application/json.", 415);
     }
@@ -240,5 +297,6 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     private sealed record ServerIdentity(Guid Id);
     private sealed record PairingRequest(string? Code, string? DeviceName);
     private sealed record Echo(string? Message);
-    private sealed record TransferRequest(long? Size, string? Sha256);
+    private sealed record TransferRequest(long? Size, string? Sha256, MediaSource? Media);
+    private sealed record VerifyRequest(Guid Id, Guid DestinationId);
 }

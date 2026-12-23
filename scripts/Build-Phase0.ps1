@@ -16,7 +16,7 @@ if ($AndroidOnly -and $Arm64) {
 }
 
 $workspace = Split-Path -Parent $PSScriptRoot
-$output = Join-Path $workspace 'artifacts\phase0'
+$output = Join-Path $workspace 'artifacts\gallery'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 
 function Assert-ExitCode([string] $Action) {
@@ -88,12 +88,12 @@ if (!$WindowsOnly) {
     finally {
         Pop-Location
     }
-    $apk = Join-Path $output 'PocketDrive-Phase0-debug.apk'
+    $apk = Join-Path $output 'PocketDrive-debug.apk'
     Copy-Item -LiteralPath (Join-Path $androidProject 'app\build\outputs\apk\debug\app-debug.apk') -Destination $apk
 }
 
 $artifactPaths = @(
-    'PocketDrive-Phase0-debug.apk'
+    'PocketDrive-debug.apk'
     'PocketDrive.Desktop-win-x64/PocketDrive.Desktop.exe'
     'PocketDrive.Desktop-win-x64.zip'
     'PocketDrive.Desktop-win-arm64/PocketDrive.Desktop.exe'

@@ -15,9 +15,10 @@ string fingerprint;
 string serverId;
 string token;
 Guid id;
+MediaRegression.Result savedMedia;
 try
 {
-    await using (var server = await PhaseZeroServer.StartAsync(directory, IPAddress.Loopback, 0))
+    await using (var server = await PhaseZeroServer.StartAsync(directory, IPAddress.Any, 0))
     {
         fingerprint = server.CertificateFingerprint;
         serverId = server.ServerId;
@@ -30,13 +31,24 @@ try
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.SecureConnectionError) { }
         await Expect(client.GetAsync(Api + "/server/health"), HttpStatusCode.OK);
+        var info = await Read(client.GetAsync(Api + "/server/info"), HttpStatusCode.OK);
+        Check(info.GetProperty("serverId").GetString() == serverId &&
+            info.GetProperty("name").GetString() == server.ServerName &&
+            info.GetProperty("protocolVersion").GetInt32() == PhaseZeroServer.ProtocolVersion,
+            "Pairing and server information differ.");
         await Expect(client.PostAsJsonAsync(Api + "/poc/echo", new { message = "Offline" }), HttpStatusCode.Unauthorized);
 
         var supersededCode = server.CreatePairingCode();
-        var code = server.CreatePairingCode();
+        var session = server.CreatePairingSession();
+        var code = session.Token;
+        var validFor = session.ExpiresAt - DateTimeOffset.UtcNow;
+        Check(server.HasActivePairingSession && validFor > TimeSpan.FromMinutes(4) &&
+            validFor <= TimeSpan.FromMinutes(5) && code.Length == 24, "QR pairing session lifetime or token is invalid.");
         await Expect(client.PostAsJsonAsync(Api + "/pairing/verify", new { code = supersededCode, deviceName = "Test" }),
             HttpStatusCode.Unauthorized);
         token = await Pair(client, code);
+        Check(!server.HasActivePairingSession, "QR pairing session remained active after use.");
+        Check(server.GetTrustedDevices() is [{ Name: "Test", LastSeen: not null }], "Paired device status is missing.");
         await Expect(client.PostAsJsonAsync(Api + "/pairing/verify", new { code, deviceName = "Test" }),
             HttpStatusCode.Unauthorized);
         Authorize(client, token);
@@ -147,6 +159,14 @@ try
             Console.WriteLine("PASS: 4 GiB + 1 MiB transferred both ways, with matching SHA-256 and a 64-bit Range offset.");
         }
 
+        savedMedia = await MediaRegression.Run(server, client, directory, bytes);
+    }
+
+    await using (var server = await PhaseZeroServer.StartAsync(directory, IPAddress.Loopback, 0))
+    {
+        using var client = Client(server, fingerprint);
+        Authorize(client, token);
+        await MediaRegression.VerifyRestart(server, client, savedMedia);
         Check(server.RevokeAllDevices() == 2, "Expected two revoked devices.");
         await Expect(client.GetAsync(PathFor(id)), HttpStatusCode.Unauthorized);
     }
@@ -169,7 +189,7 @@ static HttpClient Client(PhaseZeroServer server, string fingerprint)
             DateTime.UtcNow >= certificate.NotBefore.ToUniversalTime() && DateTime.UtcNow <= certificate.NotAfter.ToUniversalTime() &&
             CryptographicOperations.FixedTimeEquals(
                 certificate.GetCertHash(HashAlgorithmName.SHA256), Convert.FromHexString(fingerprint))
-    }) { BaseAddress = new Uri($"https://{server.ListenAddress}:{server.Port}") };
+    }) { BaseAddress = new Uri($"https://{(server.ListenAddress.Equals(IPAddress.Any) ? IPAddress.Loopback : server.ListenAddress)}:{server.Port}") };
 
 static void Authorize(HttpClient client, string token)
     => client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);

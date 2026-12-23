@@ -1,8 +1,18 @@
-# Phase 0 pairing
+# QR pairing and trusted reconnect
 
-1. Get the Windows IPv4 address, port and full lowercase or uppercase hexadecimal SHA-256 leaf certificate fingerprint directly from the Windows UI. The fingerprint is 64 hexadecimal characters. Android uses the exact pinned leaf as the server identity and checks its validity period.
-2. Generate a code in the Windows UI. It is 24 hexadecimal characters, expires after five minutes, replaces any prior code, and can be used once.
-3. Submit `POST /api/v1/pairing/verify` as JSON containing `code` and `deviceName` over the pinned connection. A successful response contains a `deviceId` GUID and a 64-character hexadecimal `token`.
-4. Send authenticated requests with `Authorization: Bearer <token>`. The desktop can revoke all device credentials in its state directory. A fresh code and a valid server pin are needed to pair again.
+The QR is a UTF-8 JSON object with the following fields.
 
-Android can reuse a previously trusted fingerprint and token after reconnecting to the same Windows identity at a different address. DNS-SD and BLE data alone confer no trust.
+| Field | Format |
+| --- | --- |
+| `protocolVersion` | Integer, currently 1 |
+| `serverId` | Persistent server UUID |
+| `serverName` | Display name |
+| `endpoints` | Array of private or link-local IPv4 addresses |
+| `port` | HTTPS TCP port |
+| `pairingToken` | 24 lowercase hexadecimal characters |
+| `expiresAt` | UTC Unix seconds |
+| `certificateFingerprint` | SHA-256 of the DER certificate, 64 lowercase hexadecimal characters |
+
+The app first validates the payload, pins the leaf certificate and checks the server ID and protocol against `GET /api/v1/server/info`. It sends the short-lived token as `code` with `deviceName` to `POST /api/v1/pairing/verify`. The normal lifetime is five minutes and only one successful redemption is allowed. The response returns `deviceId` and a device bearer `token`. The QR carries no bearer credential.
+
+Android saves the known endpoints and encrypted bearer token. Rescanning the same Windows identity can supply fresh addresses while preserving the current bearer and device identity. Revocation on Windows invalidates saved bearer credentials.

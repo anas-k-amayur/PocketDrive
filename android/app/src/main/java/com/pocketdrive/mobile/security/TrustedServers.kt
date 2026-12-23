@@ -12,7 +12,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class TrustedServer(val fingerprint: String, val address: String, val token: String)
+data class TrustedServer(
+    val fingerprint: String,
+    val address: String,
+    val token: String,
+    val id: String = "",
+    val name: String = "PocketDrive",
+    val endpoints: List<String> = listOf(address),
+    val deviceId: String = "",
+)
 
 class TrustedServers(context: Context) {
     private val preferences = context.getSharedPreferences("trusted_servers", Context.MODE_PRIVATE)
@@ -28,7 +36,12 @@ class TrustedServers(context: Context) {
         cipher.updateAAD(fingerprint.toByteArray(Charsets.UTF_8))
         val ciphertext = Base64.decode(record.getString("token"), Base64.NO_WRAP)
         val token = cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
-        return TrustedServer(fingerprint, record.getString("address"), token)
+        val address = record.getString("address")
+        val endpoints = record.optJSONArray("endpoints")?.let { array ->
+            List(array.length()) { array.getString(it) }
+        }.orEmpty().ifEmpty { listOf(address) }
+        return TrustedServer(fingerprint, address, token, record.optString("id"),
+            record.optString("name", "PocketDrive"), endpoints, record.optString("deviceId"))
     }
 
     fun save(server: TrustedServer) {
@@ -37,6 +50,8 @@ class TrustedServers(context: Context) {
         cipher.updateAAD(server.fingerprint.toByteArray(Charsets.UTF_8))
         val token = cipher.doFinal(server.token.toByteArray(Charsets.UTF_8))
         val record = JSONObject().put("address", server.address)
+            .put("id", server.id).put("name", server.name).put("deviceId", server.deviceId)
+            .put("endpoints", org.json.JSONArray(server.endpoints))
             .put("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .put("token", Base64.encodeToString(token, Base64.NO_WRAP))
         val written = preferences.edit().putString("server.${server.fingerprint}", record.toString())

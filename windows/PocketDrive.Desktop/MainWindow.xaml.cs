@@ -1,32 +1,38 @@
 using System.ComponentModel;
+using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using PocketDrive.Connectivity;
 using PocketDrive.Server;
+using QRCoder;
+using Forms = System.Windows.Forms;
 
 namespace PocketDrive.Desktop;
 
 public partial class MainWindow : Window
 {
+    private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupName = "PocketDrive";
+    private const int MaxQrEndpoints = 16;
     private readonly DesktopOptions _options;
-    private readonly DirectWireless _wireless;
-    private readonly BleBeacon _beacon = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
-    private readonly SemaphoreSlim _serverTransition = new(1);
+    private readonly Forms.NotifyIcon _trayIcon;
     private IReadOnlyList<LocalAddress> _addresses = [];
-    private HashSet<IPAddress> _addressesBeforeWireless = [];
     private PhaseZeroServer? _server;
-    private DnsSdAdvertisement? _advertisement;
-    private DateTimeOffset? _codeExpiresAt;
-    private IPAddress? _failedAutomaticAddress;
-    private IPAddress _manualAddress;
-    private int _port;
-    private bool _followWireless;
-    private bool _serverDesired;
-    private bool _usingWirelessAddress;
-    private bool _busy;
+    private Guid? _displayedDestination;
+    private DateTimeOffset? _qrExpiresAt;
+    private Task _startup = Task.CompletedTask;
+    private Task _dashboardRefresh = Task.CompletedTask;
+    private Task _destinationChange = Task.CompletedTask;
+    private DateTimeOffset _notificationReadyAt;
+    private int _completedSinceNotification;
+    private bool _keepAwake;
     private bool _closing;
     private bool _shutdownComplete;
 
@@ -34,424 +40,419 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _options = options;
-        _manualAddress = options.ListenAddress;
-        _port = options.Port;
-        PortBox.Text = _port.ToString();
-        _wireless = new DirectWireless(new DispatcherSynchronizationContext(Dispatcher), ApprovePeer);
-        _wireless.StateChanged += UpdateWireless;
-        _beacon.StatusChanged += message => Dispatcher.InvokeAsync(() =>
-        {
-            BleStatus.Text = message;
-            UpdateButtons();
-        });
-
+        _trayIcon = CreateTrayIcon();
         Loaded += OnLoaded;
+        StateChanged += OnWindowStateChanged;
         Closing += OnClosing;
         _timer.Tick += OnTick;
-        UpdateWireless();
-        UpdateButtons();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
         Loaded -= OnLoaded;
         NetworkChange.NetworkAddressChanged += OnAddressesChanged;
-        RefreshAddresses();
+        ReadStartupSetting();
+        if (_options.StartInTray)
+            Hide();
         _timer.Start();
-        _serverDesired = true;
-        var address = _addresses.FirstOrDefault(item => item.Address.Equals(_manualAddress));
-        if (address is null)
-        {
-            ServerStatus.Text = $"The configured address {_manualAddress} is unavailable. Select a local address.";
-            _serverDesired = false;
-            return;
-        }
-        await ConfigureServerAsync(address, _port, automatic: false);
+        await (_startup = StartServerAsync());
     }
 
-    private async void ApplyServer_Click(object sender, RoutedEventArgs args)
+    private async void Retry_Click(object sender, RoutedEventArgs args)
     {
-        if (!DesktopOptions.TryGetPort(PortBox.Text, out var port))
-        {
-            ServerStatus.Text = "Enter a port between 1 and 65535.";
-            return;
-        }
-        if (AddressBox.SelectedItem is not LocalAddress address)
-        {
-            ServerStatus.Text = "Choose an available IPv4 listen address.";
-            return;
-        }
-
-        _port = port;
-        _manualAddress = address.Address;
-        _followWireless = false;
-        _failedAutomaticAddress = null;
-        _serverDesired = true;
-        await ConfigureServerAsync(address, _port, automatic: false);
+        if (!_closing && _startup.IsCompleted)
+            await (_startup = StartServerAsync());
     }
 
-    private async void StopServer_Click(object sender, RoutedEventArgs args)
+    private async Task StartServerAsync()
     {
-        _serverDesired = false;
-        await RunServerOperationAsync(async () =>
-        {
-            try
-            {
-                _beacon.Stop();
-            }
-            finally
-            {
-                await StopServerAsync();
-            }
-        });
-    }
-
-    private Task ConfigureServerAsync(LocalAddress address, int port, bool automatic) =>
-        RunServerOperationAsync(async () =>
-        {
-            if (_server is { } running && running.ListenAddress.Equals(address.Address) && running.Port == port)
-            {
-                _usingWirelessAddress = automatic;
-                return;
-            }
-
-            await StopServerAsync();
-            ServerStatus.Text = $"Starting on {address.Address}:{port}…";
-            try
-            {
-                _server = await PhaseZeroServer.StartAsync(_options.DataDirectory, address.Address, port);
-            }
-            catch
-            {
-                if (automatic)
-                {
-                    _failedAutomaticAddress = address.Address;
-                }
-                throw;
-            }
-
-            _usingWirelessAddress = automatic;
-            AddressBox.SelectedItem = address;
-            ServerStatus.Text = $"Listening at https://{_server.ListenAddress}:{_server.Port}";
-            FingerprintBox.Text = _server.CertificateFingerprint;
-            if (IPAddress.IsLoopback(address.Address))
-            {
-                DiscoveryStatus.Text = "Local to this PC. Start wireless or select a LAN address to connect Android.";
-                return;
-            }
-
-            try
-            {
-                var id = Guid.Parse(_server.ServerId);
-                _advertisement = await DnsSdAdvertisement.RegisterAsync(address, port, id);
-                DiscoveryStatus.Text = $"Advertising PocketDrive-{id.ToString("N")[..8]} on the selected interface.";
-            }
-            catch (Exception error)
-            {
-                DiscoveryStatus.Text = $"Local discovery unavailable. Use the address above ({error.Message}).";
-            }
-        });
-
-    private async Task StopServerAsync()
-    {
-        var advertisement = _advertisement;
-        var server = _server;
-        _advertisement = null;
-        _server = null;
-        _usingWirelessAddress = false;
-        ClearPairingCode();
-        FingerprintBox.Clear();
-        if (advertisement is not null)
-        {
-            try
-            {
-                await advertisement.DisposeAsync();
-            }
-            catch (Win32Exception)
-            {
-                // The native registration is also removed when the process exits.
-            }
-        }
-        if (server is not null)
-        {
-            await server.DisposeAsync();
-        }
-        ServerStatus.Text = "Server stopped.";
-        DiscoveryStatus.Text = "Local discovery stopped.";
-    }
-
-    private async Task RunServerOperationAsync(Func<Task> operation)
-    {
-        await _serverTransition.WaitAsync();
+        StartButton.Visibility = Visibility.Collapsed;
+        ServerStatus.Text = "Starting the backup server…";
         try
         {
-            if (_closing)
-            {
-                return;
-            }
-            _busy = true;
-            UpdateButtons();
-            await operation();
+            _server = await PhaseZeroServer.StartAsync(_options.DataDirectory, _options.ListenAddress, _options.Port);
         }
         catch (Exception error)
         {
-            ServerStatus.Text = $"Server error. {error.Message}";
+            ServerStatus.Text = $"Could not start the backup server. {error.Message}";
+            StartButton.Visibility = Visibility.Visible;
+            ClearQr("Backup server unavailable");
+            return;
+        }
+
+        if (_closing)
+            return;
+        _server.ThumbnailProvider = DesktopThumbnails.Create;
+        _server.BackupFinished += OnBackupFinished;
+        ChooseFolderButton.IsEnabled = true;
+        ServerStatus.Text = $"{_server.ServerName} · Server running on port {_server.Port}";
+        RefreshAddresses();
+        await (_dashboardRefresh = RefreshDashboardAsync(_server));
+    }
+
+    private void OnAddressesChanged(object? sender, EventArgs args) =>
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!_closing && _server is not null)
+                RefreshAddresses();
+        });
+
+    private void RefreshAddresses()
+    {
+        var addresses = LocalAddresses.GetAvailable()
+            .Where(address => IPAddress.Any.Equals(_options.ListenAddress) || _options.ListenAddress.Equals(address.Address))
+            .ToArray();
+        var changed = !_addresses.SequenceEqual(addresses);
+        _addresses = addresses;
+        Addresses.ItemsSource = addresses;
+        AddressStatus.Text = addresses.Length == 0
+            ? "No usable local IPv4 address. Join a private Wi-Fi network or hotspot to pair a phone."
+            : "Private IPv4 interfaces";
+        PairButton.IsEnabled = addresses.Length > 0;
+        if (addresses.Length == 0)
+            ClearQr("Waiting for a local network");
+        else if (changed)
+            ShowNewQr();
+    }
+
+    private void NewQr_Click(object sender, RoutedEventArgs args) => ShowNewQr();
+
+    private void ShowNewQr()
+    {
+        if (_server is not { } server || _addresses.Count == 0)
+            return;
+        var session = server.CreatePairingSession();
+        var payload = JsonSerializer.Serialize(new
+        {
+            protocolVersion = PhaseZeroServer.ProtocolVersion,
+            serverId = server.ServerId,
+            serverName = server.ServerName,
+            endpoints = _addresses.Take(MaxQrEndpoints).Select(address => address.Address.ToString()).ToArray(),
+            port = server.Port,
+            pairingToken = session.Token,
+            expiresAt = session.ExpiresAt.ToUnixTimeSeconds(),
+            certificateFingerprint = server.CertificateFingerprint
+        });
+        using var data = QRCodeGenerator.GenerateQrCode(payload, QRCodeGenerator.ECCLevel.M);
+        using var image = new PngByteQRCode(data);
+        using var stream = new MemoryStream(image.GetGraphic(pixelsPerModule: 6));
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        bitmap.StreamSource = stream;
+        bitmap.EndInit();
+        bitmap.Freeze();
+        PairingQr.Source = bitmap;
+        PairingPlaceholder.Visibility = Visibility.Collapsed;
+        _qrExpiresAt = session.ExpiresAt;
+        PairingStatus.Text = $"Single use · Expires at {session.ExpiresAt.LocalDateTime:t}";
+    }
+
+    private void ClearQr(string message)
+    {
+        _qrExpiresAt = null;
+        PairingQr.Source = null;
+        PairingStatus.Text = "";
+        PairingPlaceholder.Text = message;
+        PairingPlaceholder.Visibility = Visibility.Visible;
+    }
+
+    private void OnTick(object? sender, EventArgs args)
+    {
+        if (_closing || _server is not { } server)
+            return;
+        if (_qrExpiresAt is { } expiry)
+        {
+            if (DateTimeOffset.UtcNow >= expiry)
+                ClearQr("QR code expired. Generate a new code to pair a phone.");
+            else if (!server.HasActivePairingSession)
+                ClearQr("QR code used. Generate a new code to pair another phone.");
+        }
+        if (_dashboardRefresh.IsCompleted && _destinationChange.IsCompleted)
+            _dashboardRefresh = RefreshDashboardAsync(server);
+    }
+
+    private async Task RefreshDashboardAsync(PhaseZeroServer server)
+    {
+        try
+        {
+            var snapshot = await Task.Run(() => (Storage: server.GetStorage(), Activity: server.GetBackupActivity()));
+            if (_closing || _server != server)
+                return;
+
+            var devices = server.GetTrustedDevices();
+            var now = DateTimeOffset.Now;
+            DeviceStatus.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Devices.ItemsSource = devices.Select(device => device.LastSeen is not { } lastSeen
+                ? $"{device.Name} · Away"
+                : now - lastSeen < TimeSpan.FromSeconds(90)
+                    ? $"{device.Name} · Active"
+                    : $"{device.Name} · Last active {lastSeen.LocalDateTime:g}").ToArray();
+            RevokeButton.IsEnabled = devices.Count > 0;
+
+            var storage = snapshot.Storage;
+            _displayedDestination = storage.Id;
+            DateFoldersCheckBox.IsChecked = server.GetBackupDateGrouping(storage.Id);
+            DateFoldersCheckBox.IsEnabled = _destinationChange.IsCompleted;
+            DestinationStatus.Text = storage.Available ? storage.Name : $"{storage.Name} · Unavailable";
+            if (storage.Available && storage.CapacityBytes is > 0 && storage.FreeBytes is { } free)
+            {
+                var total = storage.CapacityBytes.Value;
+                var used = Math.Clamp(total - free, 0, total);
+                StorageUsage.Value = 100d * used / total;
+                StorageUsage.Visibility = Visibility.Visible;
+                StorageCapacity.Text = $"{FormatSize(total)} total · {FormatSize(used)} used · {FormatSize(free)} free";
+            }
+            else
+            {
+                StorageUsage.Visibility = Visibility.Collapsed;
+                StorageCapacity.Text = "";
+            }
+
+            var activity = snapshot.Activity;
+            ActivityStatus.Text = activity.ActiveTransfers switch
+            {
+                0 => "No active backups",
+                1 => "1 active backup",
+                _ => $"{activity.ActiveTransfers} active backups"
+            };
+            HistoryStatus.Visibility = activity.Recent.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            History.ItemsSource = activity.Recent.Take(6)
+                .Select(item => $"{item.Name} · {FormatSize(item.Size)} · {DateTimeOffset.FromUnixTimeMilliseconds(item.VerifiedAt).LocalDateTime:g}")
+                .ToArray();
+            KeepComputerAwake(activity.ActiveTransfers > 0);
+            if (_completedSinceNotification > 0 && activity.ActiveTransfers == 0 && now >= _notificationReadyAt)
+                ShowCompletionNotification();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (!_closing)
+            {
+                DestinationStatus.Text = "Backup destination unavailable";
+                StorageUsage.Visibility = Visibility.Collapsed;
+                StorageCapacity.Text = "";
+                KeepComputerAwake(false);
+            }
+        }
+    }
+
+    private async void ChooseFolder_Click(object sender, RoutedEventArgs args)
+    {
+        if (_closing || _server is not { } server)
+            return;
+        var dialog = new OpenFolderDialog { Title = "Choose a PocketDrive backup destination" };
+        if (dialog.ShowDialog(this) != true)
+            return;
+        ChooseFolderButton.IsEnabled = false;
+        DateFoldersCheckBox.IsEnabled = false;
+        try
+        {
+            await (_destinationChange = Task.Run(() => server.ConfigureStorage(dialog.FolderName)));
+            await _dashboardRefresh;
+            if (!_closing)
+                await (_dashboardRefresh = RefreshDashboardAsync(server));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            if (!_closing)
+                MessageBox.Show(this, error.Message, "Could not set backup destination", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
-            _busy = false;
-            UpdateButtons();
-            _serverTransition.Release();
+            ChooseFolderButton.IsEnabled = !_closing;
+            DateFoldersCheckBox.IsEnabled = !_closing && _displayedDestination is not null;
         }
     }
 
-    private void StartDirect_Click(object sender, RoutedEventArgs args) => StartWireless(WirelessMode.WiFiDirect);
-
-    private void StartAccessPoint_Click(object sender, RoutedEventArgs args) => StartWireless(WirelessMode.PrivateAccessPoint);
-
-    private void StartWireless(WirelessMode mode)
+    private void DateFolders_Click(object sender, RoutedEventArgs args)
     {
-        if (_server is not { } server)
-        {
+        if (_server is not { } server || _displayedDestination is not { } destinationId)
             return;
-        }
-        _followWireless = true;
-        _failedAutomaticAddress = null;
-        _addressesBeforeWireless = _addresses.Select(item => item.Address).ToHashSet();
         try
         {
-            _wireless.Start(mode, Guid.Parse(server.ServerId));
+            server.SetBackupDateGrouping(destinationId, DateFoldersCheckBox.IsChecked == true);
         }
-        catch (Exception error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            DisplayWirelessError(error);
+            DateFoldersCheckBox.IsChecked = server.GetBackupDateGrouping(destinationId);
+            MessageBox.Show(this, error.Message, "Could not change backup folders", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
-    }
-
-    private void StopWireless_Click(object sender, RoutedEventArgs args)
-    {
-        try
-        {
-            _wireless.Stop();
-        }
-        catch (Exception error)
-        {
-            DisplayWirelessError(error);
-        }
-    }
-
-    private void DisplayWirelessError(Exception error)
-    {
-        UpdateWireless();
-        WirelessStatus.Text = $"Wireless unavailable (0x{error.HResult:X8}). Check Wi-Fi, drivers and Windows Mobile Hotspot.";
-    }
-
-    private void ToggleBle_Click(object sender, RoutedEventArgs args)
-    {
-        try
-        {
-            if (_beacon.IsActive)
-            {
-                _beacon.Stop();
-            }
-            else if (_server is { } server)
-            {
-                _beacon.Start(Guid.Parse(server.ServerId));
-            }
-        }
-        catch (Exception error)
-        {
-            BleStatus.Text = $"Bluetooth advertising unavailable (0x{error.HResult:X8}).";
-        }
-        UpdateButtons();
-    }
-
-    private void NewCode_Click(object sender, RoutedEventArgs args)
-    {
-        if (_server is not { } server)
-        {
-            return;
-        }
-        CodeBox.Text = server.CreatePairingCode();
-        _codeExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5);
-        UpdateCodeClock();
     }
 
     private void Revoke_Click(object sender, RoutedEventArgs args)
     {
         if (_server is not { } server ||
-            MessageBox.Show(this, "Remove storage access for every paired Android device?", "Revoke access",
-                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
-        {
+            MessageBox.Show(this, "Remove backup access for every paired device?", "Revoke access",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
-        }
-
         try
         {
             server.RevokeAllDevices();
-            ClearPairingCode();
-            UpdateDeviceCount();
+            ClearQr("Generate a new QR code to pair a phone.");
+            if (_dashboardRefresh.IsCompleted)
+                _dashboardRefresh = RefreshDashboardAsync(server);
         }
-        catch (Exception error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            DeviceStatus.Text = $"Could not revoke access. {error.Message}";
+            MessageBox.Show(this, error.Message, "Could not revoke access", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    private bool ApprovePeer(string name) =>
-        MessageBox.Show(this, $"Allow {name} to join the Wi-Fi Direct group?", "Wi-Fi Direct connection",
-            MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+    private Forms.NotifyIcon CreateTrayIcon()
+    {
+        var icon = Environment.ProcessPath is { } executable
+            ? System.Drawing.Icon.ExtractAssociatedIcon(executable)
+            : null;
+        var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add("Open PocketDrive", null, (_, _) => Dispatcher.InvokeAsync(RestoreWindow));
+        menu.Items.Add("Exit PocketDrive", null, (_, _) => Dispatcher.InvokeAsync(Close));
+        var tray = new Forms.NotifyIcon
+        {
+            Icon = icon ?? (System.Drawing.Icon)System.Drawing.SystemIcons.Application.Clone(),
+            ContextMenuStrip = menu,
+            Text = "PocketDrive",
+            Visible = true
+        };
+        tray.DoubleClick += (_, _) => Dispatcher.InvokeAsync(RestoreWindow);
+        tray.BalloonTipClicked += (_, _) => Dispatcher.InvokeAsync(RestoreWindow);
+        return tray;
+    }
 
-    private void OnAddressesChanged(object? sender, EventArgs args) =>
+    private void OnBackupFinished(BackupHistoryItem _) =>
         Dispatcher.InvokeAsync(() =>
         {
             if (!_closing)
             {
-                RefreshAddresses();
+                _completedSinceNotification++;
+                _notificationReadyAt = DateTimeOffset.Now.AddSeconds(3);
             }
         });
 
-    private void RefreshAddresses()
+    private void ShowCompletionNotification()
     {
-        var addresses = LocalAddresses.GetAvailable();
-        if (_addresses.SequenceEqual(addresses))
-        {
-            return;
-        }
-        var selected = (AddressBox.SelectedItem as LocalAddress)?.Address ?? _manualAddress;
-        _addresses = addresses;
-        AddressBox.ItemsSource = addresses;
-        AddressBox.SelectedItem = addresses.FirstOrDefault(item => item.Address.Equals(selected))
-            ?? addresses.First(item => IPAddress.IsLoopback(item.Address));
+        var summary = _completedSinceNotification == 1
+            ? "1 item was verified and saved."
+            : $"{_completedSinceNotification} items were verified and saved.";
+        _completedSinceNotification = 0;
+        _trayIcon.ShowBalloonTip(5000, "PocketDrive backup complete", summary, Forms.ToolTipIcon.Info);
     }
 
-    private async void OnTick(object? sender, EventArgs args)
+    private void Minimize_Click(object sender, RoutedEventArgs args) => WindowState = WindowState.Minimized;
+
+    private void OnWindowStateChanged(object? sender, EventArgs args)
     {
-        UpdateCodeClock();
-        UpdateDeviceCount();
-        if (_serverDesired && _followWireless && !_busy)
+        if (WindowState == WindowState.Minimized)
+            Hide();
+    }
+
+    private void RestoreWindow()
+    {
+        if (_closing)
+            return;
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    private void ReadStartupSetting()
+    {
+        try
         {
-            var candidate = GetWirelessAddress();
-            if (candidate is not null && !candidate.Address.Equals(_failedAutomaticAddress))
+            using var key = Registry.CurrentUser.OpenSubKey(StartupKey);
+            StartupCheckBox.IsChecked = key?.GetValue(StartupName) is string;
+            StartupCheckBox.IsEnabled = true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            StartupCheckBox.IsEnabled = false;
+            StartupCheckBox.ToolTip = "Windows startup settings are unavailable for this account.";
+        }
+    }
+
+    private void Startup_Click(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(StartupKey);
+            if (StartupCheckBox.IsChecked == true)
             {
-                if (!_usingWirelessAddress || !_server!.ListenAddress.Equals(candidate.Address))
-                {
-                    await ConfigureServerAsync(candidate, _port, automatic: true);
-                }
+                var executable = Environment.ProcessPath ?? throw new IOException("The executable path is unavailable.");
+                // Double a trailing backslash so it cannot escape the closing quote.
+                var path = _options.DataDirectory;
+                var escape = new string('\\', path.Length - path.TrimEnd('\\').Length);
+                key.SetValue(StartupName, $"\"{executable}\" --tray --data \"{path}{escape}\" --listen {_options.ListenAddress} --port {_options.Port}");
             }
-            else if (candidate is null && _usingWirelessAddress)
+            else
             {
-                var fallback = _addresses.FirstOrDefault(item => item.Address.Equals(_manualAddress))
-                    ?? _addresses.First(item => IPAddress.IsLoopback(item.Address));
-                await ConfigureServerAsync(fallback, _port, automatic: false);
+                key.DeleteValue(StartupName, throwOnMissingValue: false);
             }
         }
-    }
-
-    private LocalAddress? GetWirelessAddress()
-    {
-        if (!_wireless.IsAdvertising)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            return null;
+            MessageBox.Show(this, error.Message, "Could not change Windows startup", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ReadStartupSetting();
         }
-
-        if (_wireless.Peer?.LocalAddress is { } direct)
-        {
-            return _addresses.FirstOrDefault(item => item.Address.Equals(direct));
-        }
-        var candidates = _addresses
-            .Where(item => item.IsWiFiDirect && !_addressesBeforeWireless.Contains(item.Address))
-            .Take(2).ToArray();
-        return candidates.Length == 1 ? candidates[0] : null;
     }
 
-    private void UpdateWireless()
+    private void KeepComputerAwake(bool required)
     {
-        WirelessStatus.Text = _wireless.Status;
-        var accessPoint = _wireless.AccessPoint;
-        AccessPointDetails.Visibility = accessPoint is null ? Visibility.Collapsed : Visibility.Visible;
-        SsidBox.Text = accessPoint?.Ssid ?? "";
-        PassphraseBox.Text = accessPoint?.Passphrase ?? "";
-        RefreshAddresses();
-        UpdateButtons();
-    }
-
-    private void UpdateButtons()
-    {
-        var running = _server is not null;
-        ApplyServerButton.Content = running ? "Apply server address" : "Start server";
-        ApplyServerButton.IsEnabled = !_busy;
-        StopServerButton.IsEnabled = running && !_busy;
-        PairButton.IsEnabled = running && !_busy;
-        RevokeButton.IsEnabled = running && !_busy;
-        DirectButton.IsEnabled = running && !_busy && _wireless.Mode != WirelessMode.WiFiDirect;
-        AccessPointButton.IsEnabled = running && !_busy && _wireless.Mode != WirelessMode.PrivateAccessPoint;
-        StopWirelessButton.IsEnabled = _wireless.Mode != WirelessMode.Off;
-        BleButton.IsEnabled = running || _beacon.IsActive;
-        BleButton.Content = _beacon.IsActive ? "Stop BLE beacon" : "Start BLE beacon";
-    }
-
-    private void UpdateDeviceCount()
-    {
-        DeviceStatus.Text = _server is { } server ? $"Trusted devices · {server.DeviceCount}" : "";
-    }
-
-    private void UpdateCodeClock()
-    {
-        if (_codeExpiresAt is not { } expiry)
-        {
+        if (required == _keepAwake)
             return;
-        }
-        var remaining = expiry - DateTimeOffset.UtcNow;
-        if (remaining <= TimeSpan.Zero)
-        {
-            ClearPairingCode();
-            CodeExpiry.Text = "Code expired";
-            return;
-        }
-        CodeExpiry.Text = $"Expires in {remaining:m\\:ss}";
+        const uint continuous = 0x80000000;
+        const uint systemRequired = 0x00000001;
+        if (SetThreadExecutionState(required ? continuous | systemRequired : continuous) != 0)
+            _keepAwake = required;
     }
 
-    private void ClearPairingCode()
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint executionState);
+
+    private static string FormatSize(long bytes)
     {
-        _codeExpiresAt = null;
-        CodeBox.Clear();
-        CodeExpiry.Text = "";
+        const long MiB = 1024L * 1024;
+        const long GiB = 1024 * MiB;
+        if (bytes >= GiB)
+            return $"{(double)bytes / GiB:N1} GiB";
+        if (bytes >= MiB)
+            return $"{(double)bytes / MiB:N1} MiB";
+        if (bytes >= 1024)
+            return $"{bytes / 1024d:N1} KiB";
+        return $"{bytes:N0} B";
     }
 
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
         if (_shutdownComplete)
-        {
             return;
-        }
         args.Cancel = true;
         if (_closing)
-        {
             return;
-        }
         _closing = true;
         _timer.Stop();
         NetworkChange.NetworkAddressChanged -= OnAddressesChanged;
-        await _serverTransition.WaitAsync();
+        KeepComputerAwake(false);
+        _trayIcon.Visible = false;
         try
         {
-            _wireless.Dispose();
-            _beacon.Dispose();
+            await _startup;
+            await _dashboardRefresh;
+            try { await _destinationChange; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
+            if (_server is { } server)
+            {
+                server.BackupFinished -= OnBackupFinished;
+                await server.DisposeAsync();
+            }
         }
         finally
         {
-            try
-            {
-                await StopServerAsync();
-            }
-            finally
-            {
-                _serverTransition.Release();
-                _shutdownComplete = true;
-                // Also works when the async work completed inside this Closing callback.
-                _ = Dispatcher.BeginInvoke(Close);
-            }
+            var icon = _trayIcon.Icon;
+            var menu = _trayIcon.ContextMenuStrip;
+            _trayIcon.Dispose();
+            menu?.Dispose();
+            icon?.Dispose();
+            _shutdownComplete = true;
+            _ = Dispatcher.BeginInvoke(Close);
         }
     }
 }
