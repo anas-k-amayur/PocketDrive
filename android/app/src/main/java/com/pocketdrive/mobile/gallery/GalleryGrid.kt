@@ -52,6 +52,8 @@ internal fun rounded(color: Int, radius: Int): GradientDrawable =
 
 internal fun backupLabel(state: String): String = when (state) {
     "backed_up" -> "Backed up"
+    "backed_up_offline" -> "Backed up (drive offline)"
+    "missing_on_destination" -> "Missing on disk"
     "not_backed_up" -> "Not backed up"
     "queued" -> "Queued"
     "backing_up" -> "Backing up"
@@ -236,13 +238,16 @@ internal class GalleryGrid(
             val state = status(media)
             val color = when (state) {
                 "backed_up" -> Color.rgb(26, 105, 59)
+                "backed_up_offline" -> Color.rgb(161, 79, 16)
                 "backing_up" -> Color.rgb(27, 92, 160)
-                "failed" -> Color.rgb(163, 34, 39)
+                "failed", "missing_on_destination" -> Color.rgb(163, 34, 39)
                 "modified" -> Color.rgb(161, 79, 16)
                 else -> Color.rgb(66, 74, 81)
             }
             badge.text = when (state) {
                 "backed_up" -> "✓"
+                "backed_up_offline" -> "◈"
+                "missing_on_destination" -> "⚠"
                 "not_backed_up" -> "↑"
                 "queued" -> "…"
                 "backing_up" -> "↻"

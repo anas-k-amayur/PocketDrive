@@ -172,6 +172,82 @@ paths:
                   available: { type: boolean }
                   capacityBytes: { type: [integer, 'null'], minimum: 0 }
                   freeBytes: { type: [integer, 'null'], minimum: 0 }
+                  health: { type: string, enum: [available, disconnected, folder_missing, marker_mismatch, io_error, unconfigured] }
+                  volumeLabel: { type: [string, 'null'] }
+                  lastMountPath: { type: [string, 'null'] }
+                  filesystem: { type: [string, 'null'] }
+  /storage/locations:
+    get:
+      parameters:
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Paginated list of all registered storage locations, including disconnected disks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offset, limit, total, hasMore, locations]
+                properties:
+                  offset: { type: integer, minimum: 0 }
+                  limit: { type: integer, minimum: 1 }
+                  total: { type: integer, minimum: 0 }
+                  hasMore: { type: boolean }
+                  locations:
+                    type: array
+                    items: { $ref: '#/components/schemas/StorageLocation' }
+  /storage/copy-jobs:
+    get:
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: state
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Copy job summary and recent cross-location copy jobs for the device's authorized folder.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [summary, jobs]
+                properties:
+                  summary: { type: object }
+                  jobs:
+                    type: array
+                    items: { type: object }
+  /folders:
+    get:
+      parameters:
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Paginated list of user folders accessible to the authenticated device.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offset, limit, total, hasMore, folders]
+                properties:
+                  offset: { type: integer, minimum: 0 }
+                  limit: { type: integer, minimum: 1 }
+                  total: { type: integer, minimum: 0 }
+                  hasMore: { type: boolean }
+                  folders:
+                    type: array
+                    items: { $ref: '#/components/schemas/UserFolder' }
   /backup/manifest:
     get:
       parameters:
@@ -187,7 +263,7 @@ paths:
     get:
       responses:
         '200':
-          description: Backup counts for the authenticated device and active destination.
+          description: Backup counts for the authenticated device folder and active destination.
           content:
             application/json:
               schema:
@@ -195,8 +271,10 @@ paths:
                 properties:
                   destinationId: { type: string, format: uuid }
                   available: { type: boolean }
+                  health: { type: string }
                   verified: { type: integer, minimum: 0 }
                   missing: { type: integer, minimum: 0 }
+                  offline: { type: integer, minimum: 0 }
                   lastBackupAt: { type: [integer, 'null'] }
   /backup/history:
     get:
@@ -235,8 +313,35 @@ paths:
       parameters:
         - $ref: '#/components/parameters/After'
         - $ref: '#/components/parameters/Limit'
+        - name: folderId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: locationId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: includeOffline
+          in: query
+          schema: { type: boolean, default: false }
       responses:
         '200': { $ref: '#/components/responses/Manifest' }
+        default: { $ref: '#/components/responses/Problem' }
+  /media/{id}/locations:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      responses:
+        '200':
+          description: All known backup storage replicas for this media asset in the device's authorized folder.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [assetId, locations]
+                properties:
+                  assetId: { type: string, format: uuid }
+                  locations:
+                    type: array
+                    items: { $ref: '#/components/schemas/MediaReplicaLocation' }
         default: { $ref: '#/components/responses/Problem' }
   /media/{id}/thumbnail:
     parameters:
@@ -390,3 +495,50 @@ components:
         chunkSize: { const: 4194304 }
         receivedBytes: { $ref: '#/components/schemas/Size' }
         state: { enum: [uploading, complete, canceled] }
+        destinationId: { type: [string, 'null'], format: uuid }
+    StorageLocation:
+      type: object
+      required: [id, name, kind, available, health, isSelected, replicaCount, totalBytes]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { type: string }
+        volumeLabel: { type: [string, 'null'] }
+        lastMountPath: { type: [string, 'null'] }
+        filesystem: { type: [string, 'null'] }
+        available: { type: boolean }
+        health: { type: string, enum: [available, disconnected, folder_missing, marker_mismatch, io_error, unconfigured] }
+        isSelected: { type: boolean }
+        capacityBytes: { type: [integer, 'null'], minimum: 0 }
+        freeBytes: { type: [integer, 'null'], minimum: 0 }
+        lastSeenAt: { type: [integer, 'null'] }
+        replicaCount: { type: integer, minimum: 0 }
+        totalBytes: { type: integer, minimum: 0 }
+    UserFolder:
+      type: object
+      required: [folderId, profileId, profileName, displayName, assetCount, verifiedCount, offlineCount, missingCount, totalBytes]
+      properties:
+        folderId: { type: string, format: uuid }
+        profileId: { type: string, format: uuid }
+        profileName: { type: string }
+        displayName: { type: string }
+        preferredLocationId: { type: [string, 'null'], format: uuid }
+        groupByDate: { type: [boolean, 'null'] }
+        assetCount: { type: integer, minimum: 0 }
+        verifiedCount: { type: integer, minimum: 0 }
+        offlineCount: { type: integer, minimum: 0 }
+        missingCount: { type: integer, minimum: 0 }
+        totalBytes: { type: integer, minimum: 0 }
+    MediaReplicaLocation:
+      type: object
+      required: [replicaId, locationId, locationName, locationHealth, state, backedUpAt, verifiedAt]
+      properties:
+        replicaId: { type: string, format: uuid }
+        locationId: { type: string, format: uuid }
+        locationName: { type: string }
+        lastMountPath: { type: [string, 'null'] }
+        volumeLabel: { type: [string, 'null'] }
+        locationHealth: { type: string, enum: [available, disconnected, folder_missing, marker_mismatch, io_error, unconfigured] }
+        state: { type: string, enum: [verified, missing] }
+        backedUpAt: { type: integer }
+        verifiedAt: { type: integer }

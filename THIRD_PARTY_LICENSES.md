@@ -16,6 +16,8 @@ PocketDrive builds with .NET / WPF and ASP.NET Core (MIT), the Windows and Andro
 | ZXing | [Apache-2.0 license](https://github.com/zxing/zxing/blob/master/LICENSE) |
 | ZXing Android Embedded | [Apache-2.0 license](https://github.com/journeyapps/zxing-android-embedded/blob/master/COPYING) |
 | QRCoder | [MIT license](https://github.com/Shane32/QRCoder/blob/5b9e5213b89adacf5354a7297b1c32ffb6507676/LICENSE.txt) |
+| Microsoft.Data.Sqlite | [MIT license](https://github.com/dotnet/efcore/blob/main/LICENSE.txt) |
+| SQLite / SQLitePCLRaw | [SQLite Public Domain](https://www.sqlite.org/copyright.html) / [Apache-2.0](https://github.com/ericsink/SQLitePCL.raw/blob/master/LICENSE.TXT) |
 
 Review the complete SDK and runtime redistribution notices when preparing a signed production release.
 

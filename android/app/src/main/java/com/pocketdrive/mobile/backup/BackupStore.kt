@@ -19,20 +19,26 @@ data class RemoteMedia(
     val id: String, val key: String, val name: String, val path: String, val album: String,
     val mime: String, val captured: Long, val modified: Long, val size: Long, val hash: String,
     val backedUp: Long, val verified: Long, val state: String,
+    val locationId: String = "",
+    val assetId: String = id,
+    val folderId: String = "",
 ) {
     companion object {
-        fun from(json: JSONObject) = RemoteMedia(
+        fun from(json: JSONObject, defaultLocationId: String = "") = RemoteMedia(
             json.getString("id"), json.getString("key"), json.getString("name"),
             json.getString("relativePath"), json.getString("album"), json.getString("mimeType"),
             json.getLong("capturedAt"), json.getLong("modifiedAt"), json.getLong("size"),
             json.getString("sha256"), json.getLong("backedUpAt"), json.getLong("verifiedAt"), json.getString("state"),
+            locationId = json.optString("locationId", defaultLocationId).ifBlank { defaultLocationId },
+            assetId = json.optString("assetId", json.getString("id")).ifBlank { json.getString("id") },
+            folderId = json.optString("folderId", ""),
         )
     }
 }
 
 fun LocalMedia.signature() = "$generation:$size:$modifiedAt:$capturedAt"
 
-class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db", null, 1) {
+class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db", null, SCHEMA_VERSION) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE local_media (
             media_key TEXT PRIMARY KEY, uri TEXT NOT NULL, mime TEXT NOT NULL, file_name TEXT NOT NULL,
@@ -51,9 +57,68 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
             PRIMARY KEY(server, destination, id))""")
         db.execSQL("""CREATE TABLE manifest_cursor (server TEXT NOT NULL, destination TEXT NOT NULL,
             revision INTEGER NOT NULL, PRIMARY KEY(server, destination))""")
+        createV2Tables(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.beginTransaction()
+            try {
+                createV2Tables(db)
+                seedV2FromV1(db)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    private fun createV2Tables(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS servers (
+            server_id TEXT PRIMARY KEY, name TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            last_connected_at INTEGER NOT NULL, active_location_id TEXT)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS storage_locations (
+            server_id TEXT NOT NULL, location_id TEXT NOT NULL, display_name TEXT NOT NULL,
+            kind TEXT NOT NULL, volume_label TEXT, last_mount_path TEXT, filesystem TEXT,
+            last_available INTEGER NOT NULL, health TEXT NOT NULL, is_selected INTEGER NOT NULL,
+            last_seen_at INTEGER, capacity_bytes INTEGER, free_bytes INTEGER,
+            replica_count INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(server_id, location_id))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS authorized_folders (
+            server_id TEXT NOT NULL, folder_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+            profile_name TEXT NOT NULL, display_name TEXT NOT NULL,
+            PRIMARY KEY(server_id, folder_id))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS remote_replicas (
+            server_id TEXT NOT NULL, location_id TEXT NOT NULL, replica_id TEXT NOT NULL,
+            asset_id TEXT NOT NULL, folder_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+            size INTEGER NOT NULL, state TEXT NOT NULL, backed_up_at INTEGER NOT NULL,
+            verified_at INTEGER NOT NULL,
+            PRIMARY KEY(server_id, location_id, replica_id))""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_replicas_hash ON remote_replicas(server_id, sha256, size)")
+    }
+
+    private fun seedV2FromV1(db: SQLiteDatabase) {
+        // Non-destructively preserve every previously known (server, destination) from v1 tables.
+        db.execSQL("""
+            INSERT OR IGNORE INTO storage_locations(
+                server_id, location_id, display_name, kind, volume_label, last_mount_path, filesystem,
+                last_available, health, is_selected, last_seen_at, capacity_bytes, free_bytes, replica_count, total_bytes)
+            SELECT DISTINCT server, destination, 'Previous destination (' || substr(destination, 1, 8) || ')',
+                'unknown', NULL, NULL, NULL, 0, 'disconnected', 0, NULL, NULL, NULL, 0, 0
+            FROM (
+                SELECT server, destination FROM backup
+                UNION SELECT server, destination FROM manifest
+                UNION SELECT server, destination FROM manifest_cursor
+            )
+            WHERE server <> '' AND destination <> ''
+        """)
+        db.execSQL("""
+            INSERT OR IGNORE INTO remote_replicas(
+                server_id, location_id, replica_id, asset_id, folder_id, sha256, size, state, backed_up_at, verified_at)
+            SELECT server, destination, id, id, '', sha256, size, state, backed_up, verified
+            FROM manifest
+        """)
+    }
 
     fun index(media: List<LocalMedia>) {
         val db = writableDatabase
@@ -122,6 +187,9 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
                 db.execSQL("INSERT OR REPLACE INTO manifest VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     arrayOf<Any>(target.server, target.id, row.id, row.key, row.name, row.path, row.album,
                         row.mime, row.captured, row.modified, row.size, row.hash, row.backedUp, row.verified, row.state))
+                db.execSQL("INSERT OR REPLACE INTO remote_replicas VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    arrayOf<Any>(target.server, row.locationId.ifBlank { target.id }, row.id, row.assetId,
+                        row.folderId, row.hash, row.size, row.state, row.backedUp, row.verified))
             }
             db.execSQL("INSERT OR REPLACE INTO manifest_cursor VALUES (?,?,?)",
                 arrayOf<Any>(target.server, target.id, revision))
@@ -139,8 +207,152 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
             while (rows.moveToNext()) {
                 add(RemoteMedia(rows.getString(0), rows.getString(1), rows.getString(2), rows.getString(3),
                     rows.getString(4), rows.getString(5), rows.getLong(6), rows.getLong(7),
-                    rows.getLong(8), rows.getString(9), rows.getLong(10), rows.getLong(11), rows.getString(12)))
+                    rows.getLong(8), rows.getString(9), rows.getLong(10), rows.getLong(11), rows.getString(12),
+                    locationId = target.id))
             }
         }
+    }
+
+    fun allVerifiedManifest(serverId: String): List<RemoteMedia> = readableDatabase.rawQuery(
+        """SELECT destination,id,media_key,file_name,relative_path,album,mime,captured,modified,size,sha256,backed_up,verified,state
+            FROM manifest WHERE server=? AND state='verified' ORDER BY captured DESC""",
+        arrayOf(serverId)).use { rows ->
+        buildList {
+            while (rows.moveToNext()) {
+                add(RemoteMedia(rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
+                    rows.getString(5), rows.getString(6), rows.getLong(7), rows.getLong(8),
+                    rows.getLong(9), rows.getString(10), rows.getLong(11), rows.getLong(12), rows.getString(13),
+                    locationId = rows.getString(0)))
+            }
+        }
+    }
+
+    fun upsertServer(serverId: String, name: String, fingerprint: String, activeLocationId: String?) {
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO servers VALUES (?,?,?,?,?)",
+            arrayOf<Any?>(serverId, name, fingerprint, System.currentTimeMillis(), activeLocationId),
+        )
+    }
+
+    fun upsertLocations(serverId: String, locations: List<StorageLocation>, markMissingDisconnected: Boolean = false) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (markMissingDisconnected) {
+                db.execSQL("UPDATE storage_locations SET is_selected=0 WHERE server_id=?", arrayOf(serverId))
+            }
+            for (loc in locations) {
+                db.execSQL(
+                    "INSERT OR REPLACE INTO storage_locations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    arrayOf<Any?>(
+                        serverId, loc.id, loc.name, loc.kind, loc.volumeLabel, loc.lastMountPath, loc.filesystem,
+                        if (loc.available) 1 else 0, loc.health, if (loc.isSelected) 1 else 0,
+                        loc.lastSeenAt, loc.capacityBytes, loc.freeBytes, loc.replicaCount, loc.totalBytes,
+                    ),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun upsertSingleLocation(loc: StorageLocation) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (loc.isSelected) {
+                db.execSQL("UPDATE storage_locations SET is_selected=0 WHERE server_id=?", arrayOf(loc.serverId))
+            }
+            db.execSQL(
+                "INSERT OR REPLACE INTO storage_locations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                arrayOf<Any?>(
+                    loc.serverId, loc.id, loc.name, loc.kind, loc.volumeLabel, loc.lastMountPath, loc.filesystem,
+                    if (loc.available) 1 else 0, loc.health, if (loc.isSelected) 1 else 0,
+                    loc.lastSeenAt, loc.capacityBytes, loc.freeBytes, loc.replicaCount, loc.totalBytes,
+                ),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun locations(serverId: String): List<StorageLocation> = readableDatabase.rawQuery(
+        """SELECT location_id,display_name,kind,volume_label,last_mount_path,filesystem,
+            last_available,health,is_selected,last_seen_at,capacity_bytes,free_bytes,replica_count,total_bytes
+            FROM storage_locations WHERE server_id=? ORDER BY is_selected DESC, display_name COLLATE NOCASE ASC""",
+        arrayOf(serverId)).use { rows ->
+        buildList {
+            while (rows.moveToNext()) {
+                add(StorageLocation(
+                    serverId = serverId,
+                    id = rows.getString(0),
+                    name = rows.getString(1),
+                    kind = rows.getString(2),
+                    volumeLabel = if (rows.isNull(3)) null else rows.getString(3),
+                    lastMountPath = if (rows.isNull(4)) null else rows.getString(4),
+                    filesystem = if (rows.isNull(5)) null else rows.getString(5),
+                    available = rows.getInt(6) != 0,
+                    health = rows.getString(7),
+                    isSelected = rows.getInt(8) != 0,
+                    lastSeenAt = if (rows.isNull(9)) null else rows.getLong(9),
+                    capacityBytes = if (rows.isNull(10)) null else rows.getLong(10),
+                    freeBytes = if (rows.isNull(11)) null else rows.getLong(11),
+                    replicaCount = rows.getLong(12),
+                    totalBytes = rows.getLong(13),
+                ))
+            }
+        }
+    }
+
+    fun upsertFolders(serverId: String, folders: List<AuthorizedFolder>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("DELETE FROM authorized_folders WHERE server_id=?", arrayOf(serverId))
+            for (folder in folders) {
+                db.execSQL("INSERT OR REPLACE INTO authorized_folders VALUES (?,?,?,?,?)",
+                    arrayOf<Any>(serverId, folder.folderId, folder.profileId, folder.profileName, folder.displayName))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun folders(serverId: String): List<AuthorizedFolder> = readableDatabase.rawQuery(
+        "SELECT folder_id,profile_id,profile_name,display_name FROM authorized_folders WHERE server_id=? ORDER BY profile_name,display_name",
+        arrayOf(serverId)).use { rows ->
+        buildList {
+            while (rows.moveToNext()) {
+                add(AuthorizedFolder(serverId, rows.getString(0), rows.getString(1), rows.getString(2), rows.getString(3)))
+            }
+        }
+    }
+
+    fun allReplicas(serverId: String): List<RemoteReplica> = readableDatabase.rawQuery(
+        """SELECT location_id,replica_id,asset_id,folder_id,sha256,size,state,backed_up_at,verified_at
+            FROM remote_replicas WHERE server_id=?""",
+        arrayOf(serverId)).use { rows ->
+        buildList {
+            while (rows.moveToNext()) {
+                add(RemoteReplica(serverId, rows.getString(0), rows.getString(1), rows.getString(2),
+                    rows.getString(3), rows.getString(4), rows.getLong(5), rows.getString(6),
+                    rows.getLong(7), rows.getLong(8)))
+            }
+        }
+    }
+
+    fun saveReplica(replica: RemoteReplica) {
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO remote_replicas VALUES (?,?,?,?,?,?,?,?,?,?)",
+            arrayOf<Any>(replica.serverId, replica.locationId, replica.replicaId, replica.assetId,
+                replica.folderId, replica.sha256, replica.size, replica.state, replica.backedUpAt, replica.verifiedAt),
+        )
+    }
+
+    companion object {
+        const val SCHEMA_VERSION = 2
     }
 }

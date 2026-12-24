@@ -77,6 +77,26 @@ class PocketDriveApiTest {
         }
     }
 
+    @Test
+    fun `reads multi-location storage folders and optional destinationId`() {
+        withServer { server, certificate ->
+            val locId = "11111111-1111-4111-8111-111111111111"
+            val folderId = "22222222-2222-4222-8222-222222222222"
+            val transferId = "3f66ef82-03f2-4776-b80b-e81d215abf4b"
+            server.enqueue(json("""{"offset":0,"limit":30,"total":1,"hasMore":false,"locations":[{"id":"$locId","name":"Disk X","kind":"removable_disk","available":false,"health":"disconnected","isSelected":true}]}"""))
+            server.enqueue(json("""{"offset":0,"limit":30,"total":1,"hasMore":false,"folders":[{"folderId":"$folderId","profileId":"$folderId","profileName":"Anas","displayName":"Pixel 9"}]}"""))
+            server.enqueue(json("""{"id":"$transferId","size":4,"sha256":"${"a".repeat(64)}","chunkSize":4194304,"receivedBytes":0,"state":"uploading","destinationId":"$locId"}"""))
+            PocketDriveApi(server.url("/"), fingerprint(certificate), null, "b".repeat(64)).use { api ->
+                val locs = api.locations()
+                assertEquals("disconnected", locs.getJSONArray("locations").getJSONObject(0).getString("health"))
+                val flds = api.folders()
+                assertEquals("Anas", flds.getJSONArray("folders").getJSONObject(0).getString("profileName"))
+                val status = api.inspect(transferId)
+                assertEquals(locId, status.destinationId)
+            }
+        }
+    }
+
     private fun withServer(test: (MockWebServer, HeldCertificate) -> Unit) {
         val certificate = HeldCertificate.Builder().commonName("pocketdrive-test.invalid").build()
         val key = HandshakeCertificates.Builder().heldCertificate(certificate).build()

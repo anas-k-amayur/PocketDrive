@@ -1,0 +1,36 @@
+<UserControl x:Class="PocketDrive.Desktop.Views.FoldersView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="New profile…" Style="{StaticResource PrimaryButton}" Click="NewProfile_Click" Margin="0,0,8,0" />
+                            <Button Content="Refresh" Click="Refresh_Click" Margin="0" />
+                        </StackPanel>
+                        <TextBlock Text="User Profiles" Style="{StaticResource SectionTitle}" Margin="0" />
+                    </DockPanel>
+                    <TextBlock Text="Each profile groups one or more device folders with independent media records and metadata. Renaming profiles or folders never moves or deletes backup files on disk."
+                               Style="{StaticResource SubtleText}" Margin="0,0,0,12" />
+                    <ItemsControl x:Name="ProfilesPanel" />
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <CheckBox x:Name="ShowArchivedCheck" Content="Show archived" VerticalAlignment="Center"
+                                      Margin="0,0,12,0" Click="ShowArchived_Click" />
+                            <Button Content="New device folder…" Style="{StaticResource PrimaryButton}" Click="NewFolder_Click" Margin="0" />
+                        </StackPanel>
+                        <TextBlock Text="Device Folders" Style="{StaticResource SectionTitle}" Margin="0" />
+                    </DockPanel>
+                    <ItemsControl x:Name="FoldersPanel" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

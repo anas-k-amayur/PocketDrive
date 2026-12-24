@@ -1,10 +1,12 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -21,8 +23,10 @@ public partial class MainWindow : Window
     private const string StartupName = "PocketDrive";
     private const int MaxQrEndpoints = 16;
     private readonly DesktopOptions _options;
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
+    // Lightweight timer checks QR expiration and active transfers in RAM only (no periodic HDD spin-up).
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly Forms.NotifyIcon _trayIcon;
+    private DeviceWatcher? _deviceWatcher;
     private IReadOnlyList<LocalAddress> _addresses = [];
     private PhaseZeroServer? _server;
     private Guid? _displayedDestination;
@@ -35,6 +39,7 @@ public partial class MainWindow : Window
     private bool _keepAwake;
     private bool _closing;
     private bool _shutdownComplete;
+    private string _activeTab = "overview";
 
     public MainWindow(DesktopOptions options)
     {
@@ -45,12 +50,17 @@ public partial class MainWindow : Window
         StateChanged += OnWindowStateChanged;
         Closing += OnClosing;
         _timer.Tick += OnTick;
+        FoldersPage.Changed += OnChildDataChanged;
+        StoragePage.Changed += OnStorageChanged;
+        DevicesPage.Changed += OnChildDataChanged;
+        DevicesPage.RequestNewQr += (folderId, profileId) => ShowNewQr(folderId, profileId);
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
         Loaded -= OnLoaded;
         NetworkChange.NetworkAddressChanged += OnAddressesChanged;
+        _deviceWatcher = new DeviceWatcher(this, OnHardwareDevicesChanged);
         ReadStartupSetting();
         if (_options.StartInTray)
             Hide();
@@ -68,13 +78,16 @@ public partial class MainWindow : Window
     {
         StartButton.Visibility = Visibility.Collapsed;
         ServerStatus.Text = "Starting the backup server…";
+        NavServerState.Text = "Starting…";
         try
         {
-            _server = await PhaseZeroServer.StartAsync(_options.DataDirectory, _options.ListenAddress, _options.Port);
+            _server = await PhaseZeroServer.StartAsync(
+                _options.DataDirectory, _options.ListenAddress, _options.Port, _options.LegacyPhase0Directory);
         }
         catch (Exception error)
         {
             ServerStatus.Text = $"Could not start the backup server. {error.Message}";
+            NavServerState.Text = "Error";
             StartButton.Visibility = Visibility.Visible;
             ClearQr("Backup server unavailable");
             return;
@@ -86,8 +99,51 @@ public partial class MainWindow : Window
         _server.BackupFinished += OnBackupFinished;
         ChooseFolderButton.IsEnabled = true;
         ServerStatus.Text = $"{_server.ServerName} · Server running on port {_server.Port}";
+        NavServerState.Text = $"Port {_server.Port} · Running";
+
+        GalleryPage.Attach(_server);
+        FoldersPage.Attach(_server);
+        StoragePage.Attach(_server);
+        DevicesPage.Attach(_server);
+        UpdateSettingsInfo(_server);
+
         RefreshAddresses();
-        await (_dashboardRefresh = RefreshDashboardAsync(_server));
+        await (_dashboardRefresh = RefreshDashboardAsync(_server, refreshDiskHealth: false));
+    }
+
+    private void OnHardwareDevicesChanged()
+    {
+        if (_closing || _server is not { } server)
+            return;
+        if (_dashboardRefresh.IsCompleted && _destinationChange.IsCompleted)
+        {
+            _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: true);
+            StoragePage.Refresh(refreshHealth: false);
+            if (_activeTab == "gallery")
+                GalleryPage.RefreshAll();
+            FoldersPage.Refresh();
+        }
+    }
+
+    private void OnChildDataChanged()
+    {
+        if (_closing || _server is not { } server)
+            return;
+        if (_activeTab == "gallery")
+            GalleryPage.RefreshAll();
+        if (_dashboardRefresh.IsCompleted)
+            _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false);
+    }
+
+    private void OnStorageChanged()
+    {
+        if (_closing || _server is not { } server)
+            return;
+        FoldersPage.Refresh();
+        if (_activeTab == "gallery")
+            GalleryPage.RefreshAll();
+        if (_dashboardRefresh.IsCompleted)
+            _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false);
     }
 
     private void OnAddressesChanged(object? sender, EventArgs args) =>
@@ -117,35 +173,44 @@ public partial class MainWindow : Window
 
     private void NewQr_Click(object sender, RoutedEventArgs args) => ShowNewQr();
 
-    private void ShowNewQr()
+    private void ShowNewQr(Guid? targetFolderId = null, Guid? targetProfileId = null)
     {
         if (_server is not { } server || _addresses.Count == 0)
             return;
-        var session = server.CreatePairingSession();
-        var payload = JsonSerializer.Serialize(new
+        try
         {
-            protocolVersion = PhaseZeroServer.ProtocolVersion,
-            serverId = server.ServerId,
-            serverName = server.ServerName,
-            endpoints = _addresses.Take(MaxQrEndpoints).Select(address => address.Address.ToString()).ToArray(),
-            port = server.Port,
-            pairingToken = session.Token,
-            expiresAt = session.ExpiresAt.ToUnixTimeSeconds(),
-            certificateFingerprint = server.CertificateFingerprint
-        });
-        using var data = QRCodeGenerator.GenerateQrCode(payload, QRCodeGenerator.ECCLevel.M);
-        using var image = new PngByteQRCode(data);
-        using var stream = new MemoryStream(image.GetGraphic(pixelsPerModule: 6));
-        var bitmap = new BitmapImage();
-        bitmap.BeginInit();
-        bitmap.CacheOption = BitmapCacheOption.OnLoad;
-        bitmap.StreamSource = stream;
-        bitmap.EndInit();
-        bitmap.Freeze();
-        PairingQr.Source = bitmap;
-        PairingPlaceholder.Visibility = Visibility.Collapsed;
-        _qrExpiresAt = session.ExpiresAt;
-        PairingStatus.Text = $"Single use · Expires at {session.ExpiresAt.LocalDateTime:t}";
+            var session = server.CreatePairingSession(targetFolderId, targetProfileId);
+            var payload = JsonSerializer.Serialize(new
+            {
+                protocolVersion = PhaseZeroServer.ProtocolVersion,
+                serverId = server.ServerId,
+                serverName = server.ServerName,
+                endpoints = _addresses.Take(MaxQrEndpoints).Select(address => address.Address.ToString()).ToArray(),
+                port = server.Port,
+                pairingToken = session.Token,
+                expiresAt = session.ExpiresAt.ToUnixTimeSeconds(),
+                certificateFingerprint = server.CertificateFingerprint
+            });
+            using var data = QRCodeGenerator.GenerateQrCode(payload, QRCodeGenerator.ECCLevel.M);
+            using var image = new PngByteQRCode(data);
+            using var stream = new MemoryStream(image.GetGraphic(pixelsPerModule: 6));
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = stream;
+            bitmap.EndInit();
+            bitmap.Freeze();
+            _qrExpiresAt = session.ExpiresAt;
+            var status = $"Single use · Expires at {session.ExpiresAt.LocalDateTime:t}";
+            PairingQr.Source = bitmap;
+            PairingPlaceholder.Visibility = Visibility.Collapsed;
+            PairingStatus.Text = status;
+            DevicesPage.UpdateQr(bitmap, status, "", true);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Could not create QR code", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void ClearQr(string message)
@@ -155,6 +220,7 @@ public partial class MainWindow : Window
         PairingStatus.Text = "";
         PairingPlaceholder.Text = message;
         PairingPlaceholder.Visibility = Visibility.Visible;
+        DevicesPage.UpdateQr(null, "", message, _addresses.Count > 0 && _server is not null);
     }
 
     private void OnTick(object? sender, EventArgs args)
@@ -169,45 +235,80 @@ public partial class MainWindow : Window
                 ClearQr("QR code used. Generate a new code to pair another phone.");
         }
         if (_dashboardRefresh.IsCompleted && _destinationChange.IsCompleted)
-            _dashboardRefresh = RefreshDashboardAsync(server);
+            _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false);
     }
 
-    private async Task RefreshDashboardAsync(PhaseZeroServer server)
+    private async Task RefreshDashboardAsync(PhaseZeroServer server, bool refreshDiskHealth)
     {
         try
         {
-            var snapshot = await Task.Run(() => (Storage: server.GetStorage(), Activity: server.GetBackupActivity()));
+            var snapshot = await Task.Run(() =>
+            {
+                if (refreshDiskHealth)
+                    server.RefreshStorageHealth();
+                var storage = server.GetStorage();
+                var activity = server.GetBackupActivity();
+                var summary = server.QueryGallery(new GalleryQuery(Offset: 0, Limit: 1)).Summary;
+                var devices = server.GetTrustedDevices();
+                var locCount = server.ListLocations(refreshHealth: false).Count;
+                var folderCount = server.ListFolders(includeArchived: false).Count;
+                return (Storage: storage, Activity: activity, Summary: summary, Devices: devices, LocCount: locCount, FolderCount: folderCount);
+            });
             if (_closing || _server != server)
                 return;
 
-            var devices = server.GetTrustedDevices();
             var now = DateTimeOffset.Now;
-            DeviceStatus.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            Devices.ItemsSource = devices.Select(device => device.LastSeen is not { } lastSeen
-                ? $"{device.Name} · Away"
-                : now - lastSeen < TimeSpan.FromSeconds(90)
-                    ? $"{device.Name} · Active"
-                    : $"{device.Name} · Last active {lastSeen.LocalDateTime:g}").ToArray();
-            RevokeButton.IsEnabled = devices.Count > 0;
+            DeviceStatus.Visibility = snapshot.Devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Devices.ItemsSource = snapshot.Devices.Select(device =>
+            {
+                var status = device.LastSeen is not { } lastSeen
+                    ? "Away"
+                    : now - lastSeen < TimeSpan.FromSeconds(90)
+                        ? "Active"
+                        : $"Last active {lastSeen.LocalDateTime:g}";
+                return $"{device.Name} · {device.ActiveFolderName} · {status}";
+            }).ToArray();
 
             var storage = snapshot.Storage;
-            _displayedDestination = storage.Id;
-            DateFoldersCheckBox.IsChecked = server.GetBackupDateGrouping(storage.Id);
-            DateFoldersCheckBox.IsEnabled = _destinationChange.IsCompleted;
-            DestinationStatus.Text = storage.Available ? storage.Name : $"{storage.Name} · Unavailable";
-            if (storage.Available && storage.CapacityBytes is > 0 && storage.FreeBytes is { } free)
+            if (storage.Id == Guid.Empty)
             {
-                var total = storage.CapacityBytes.Value;
-                var used = Math.Clamp(total - free, 0, total);
-                StorageUsage.Value = 100d * used / total;
-                StorageUsage.Visibility = Visibility.Visible;
-                StorageCapacity.Text = $"{FormatSize(total)} total · {FormatSize(used)} used · {FormatSize(free)} free";
-            }
-            else
-            {
+                _displayedDestination = null;
+                DateFoldersCheckBox.IsEnabled = false;
+                DestinationStatus.Text = "No backup location selected yet. Choose an explicit folder on a local or removable disk.";
                 StorageUsage.Visibility = Visibility.Collapsed;
                 StorageCapacity.Text = "";
             }
+            else
+            {
+                _displayedDestination = storage.Id;
+                DateFoldersCheckBox.IsChecked = server.GetBackupDateGrouping(storage.Id);
+                DateFoldersCheckBox.IsEnabled = _destinationChange.IsCompleted;
+                var health = LocationHealthExtensions.Parse(storage.Health);
+                DestinationStatus.Text = storage.Available
+                    ? $"{storage.Name} · {storage.LastMountPath?.TrimEnd('\\') ?? "Mounted"}"
+                    : $"{storage.Name} · {health.ToDisplayLabel()}";
+
+                if (storage.CapacityBytes is > 0 && storage.FreeBytes is { } free)
+                {
+                    var total = storage.CapacityBytes.Value;
+                    var used = Math.Clamp(total - free, 0, total);
+                    StorageUsage.Value = 100d * used / total;
+                    StorageUsage.Visibility = Visibility.Visible;
+                    StorageCapacity.Text = storage.Available
+                        ? $"{FormatHelpers.FormatSize(total)} total · {FormatHelpers.FormatSize(used)} used · {FormatHelpers.FormatSize(free)} free"
+                        : $"Last seen: {FormatHelpers.FormatSize(total)} total · {FormatHelpers.FormatSize(free)} free (currently unavailable)";
+                }
+                else
+                {
+                    StorageUsage.Visibility = Visibility.Collapsed;
+                    StorageCapacity.Text = "";
+                }
+            }
+
+            var s = snapshot.Summary;
+            LibrarySummaryText.Text =
+                $"{s.TotalAssets:N0} items ({FormatHelpers.FormatSize(s.TotalBytes)}) across {snapshot.FolderCount} folder(s) and {snapshot.LocCount} location(s)\n" +
+                $"{s.AvailableAssets:N0} available · {s.OfflineAssets:N0} offline · {s.MissingAssets:N0} missing";
 
             var activity = snapshot.Activity;
             ActivityStatus.Text = activity.ActiveTransfers switch
@@ -218,8 +319,20 @@ public partial class MainWindow : Window
             };
             HistoryStatus.Visibility = activity.Recent.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             History.ItemsSource = activity.Recent.Take(6)
-                .Select(item => $"{item.Name} · {FormatSize(item.Size)} · {DateTimeOffset.FromUnixTimeMilliseconds(item.VerifiedAt).LocalDateTime:g}")
+                .Select(item =>
+                {
+                    var parts = new[]
+                    {
+                        item.Name,
+                        FormatHelpers.FormatSize(item.Size),
+                        item.FolderName,
+                        item.LocationName,
+                        DateTimeOffset.FromUnixTimeMilliseconds(item.VerifiedAt).LocalDateTime.ToString("g")
+                    }.Where(p => !string.IsNullOrWhiteSpace(p));
+                    return string.Join(" · ", parts);
+                })
                 .ToArray();
+
             KeepComputerAwake(activity.ActiveTransfers > 0);
             if (_completedSinceNotification > 0 && activity.ActiveTransfers == 0 && now >= _notificationReadyAt)
                 ShowCompletionNotification();
@@ -233,6 +346,70 @@ public partial class MainWindow : Window
                 StorageCapacity.Text = "";
                 KeepComputerAwake(false);
             }
+        }
+    }
+
+    private void UpdateSettingsInfo(PhaseZeroServer server)
+    {
+        DataPathText.Text = $"Data directory: {server.DataDirectory}";
+        var report = server.MigrationReport;
+        if (report.Performed)
+        {
+            var phase0 = report.CopiedFromPhase0 ? " (copied non-destructively from Phase0)" : "";
+            MigrationSummaryText.Text =
+                $"Legacy data migrated{phase0}: {report.LocationsImported} location(s), {report.FoldersImported} folder(s), " +
+                $"{report.DevicesImported} device(s), {report.AssetsImported} media record(s), {report.TransfersImported} transfer(s).";
+        }
+        else if (report.MigratedAt is not null)
+        {
+            var phase0 = report.CopiedFromPhase0 ? " (origin: Phase0 preserved intact)" : "";
+            MigrationSummaryText.Text = $"Database migrated on {FormatHelpers.FormatTimestamp(report.MigratedAt)}{phase0}.";
+        }
+        else
+        {
+            MigrationSummaryText.Text = "Database initialized on SQLite (no legacy Phase0 migration needed).";
+        }
+        var cacheStats = server.GetThumbnailCacheStats();
+        ThumbCacheText.Text = $"Cached thumbnails: {cacheStats.FileCount:N0} file(s) · {FormatHelpers.FormatSize(cacheStats.TotalBytes)}";
+    }
+
+    private void Nav_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string tag)
+            SwitchTab(tag);
+    }
+
+    private void OpenGallery_Click(object sender, RoutedEventArgs e) => SwitchTab("gallery");
+    private void OpenStorage_Click(object sender, RoutedEventArgs e) => SwitchTab("storage");
+    private void OpenDevices_Click(object sender, RoutedEventArgs e) => SwitchTab("devices");
+
+    private void SwitchTab(string tag)
+    {
+        _activeTab = tag;
+        OverviewPage.Visibility = tag == "overview" ? Visibility.Visible : Visibility.Collapsed;
+        GalleryPage.Visibility = tag == "gallery" ? Visibility.Visible : Visibility.Collapsed;
+        FoldersPage.Visibility = tag == "folders" ? Visibility.Visible : Visibility.Collapsed;
+        StoragePage.Visibility = tag == "storage" ? Visibility.Visible : Visibility.Collapsed;
+        DevicesPage.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+
+        var active = (Style)FindResource("NavButtonActive");
+        var normal = (Style)FindResource("NavButton");
+        NavOverview.Style = tag == "overview" ? active : normal;
+        NavGallery.Style = tag == "gallery" ? active : normal;
+        NavFolders.Style = tag == "folders" ? active : normal;
+        NavStorage.Style = tag == "storage" ? active : normal;
+        NavDevices.Style = tag == "devices" ? active : normal;
+        NavSettings.Style = tag == "settings" ? active : normal;
+
+        if (_server is null) return;
+        switch (tag)
+        {
+            case "gallery": GalleryPage.RefreshAll(); break;
+            case "folders": FoldersPage.Refresh(); break;
+            case "storage": StoragePage.Refresh(refreshHealth: false); break;
+            case "devices": DevicesPage.Refresh(); break;
+            case "settings": UpdateSettingsInfo(_server); break;
         }
     }
 
@@ -250,7 +427,10 @@ public partial class MainWindow : Window
             await (_destinationChange = Task.Run(() => server.ConfigureStorage(dialog.FolderName)));
             await _dashboardRefresh;
             if (!_closing)
-                await (_dashboardRefresh = RefreshDashboardAsync(server));
+            {
+                await (_dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false));
+                StoragePage.Refresh(refreshHealth: false);
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -271,6 +451,7 @@ public partial class MainWindow : Window
         try
         {
             server.SetBackupDateGrouping(destinationId, DateFoldersCheckBox.IsChecked == true);
+            StoragePage.Refresh(refreshHealth: false);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -279,23 +460,20 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Revoke_Click(object sender, RoutedEventArgs args)
+    private void OpenDataFolder_Click(object sender, RoutedEventArgs e)
     {
-        if (_server is not { } server ||
-            MessageBox.Show(this, "Remove backup access for every paired device?", "Revoke access",
-                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+        try { Process.Start("explorer.exe", $"\"{_options.DataDirectory}\""); }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "PocketDrive", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
+    private void ClearThumbCache_Click(object sender, RoutedEventArgs e)
+    {
+        if (_server is not { } server) return;
+        if (MessageBox.Show(this, "Clear cached thumbnails? Backup metadata and original media files are unaffected.",
+                "Clear thumbnail cache", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
-        try
-        {
-            server.RevokeAllDevices();
-            ClearQr("Generate a new QR code to pair a phone.");
-            if (_dashboardRefresh.IsCompleted)
-                _dashboardRefresh = RefreshDashboardAsync(server);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            MessageBox.Show(this, error.Message, "Could not revoke access", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+        server.ClearThumbnailCache();
+        UpdateSettingsInfo(server);
     }
 
     private Forms.NotifyIcon CreateTrayIcon()
@@ -325,6 +503,8 @@ public partial class MainWindow : Window
             {
                 _completedSinceNotification++;
                 _notificationReadyAt = DateTimeOffset.Now.AddSeconds(3);
+                if (_activeTab == "gallery")
+                    GalleryPage.RefreshAll();
             }
         });
 
@@ -377,7 +557,6 @@ public partial class MainWindow : Window
             if (StartupCheckBox.IsChecked == true)
             {
                 var executable = Environment.ProcessPath ?? throw new IOException("The executable path is unavailable.");
-                // Double a trailing backslash so it cannot escape the closing quote.
                 var path = _options.DataDirectory;
                 var escape = new string('\\', path.Length - path.TrimEnd('\\').Length);
                 key.SetValue(StartupName, $"\"{executable}\" --tray --data \"{path}{escape}\" --listen {_options.ListenAddress} --port {_options.Port}");
@@ -407,19 +586,6 @@ public partial class MainWindow : Window
     [DllImport("kernel32.dll")]
     private static extern uint SetThreadExecutionState(uint executionState);
 
-    private static string FormatSize(long bytes)
-    {
-        const long MiB = 1024L * 1024;
-        const long GiB = 1024 * MiB;
-        if (bytes >= GiB)
-            return $"{(double)bytes / GiB:N1} GiB";
-        if (bytes >= MiB)
-            return $"{(double)bytes / MiB:N1} MiB";
-        if (bytes >= 1024)
-            return $"{bytes / 1024d:N1} KiB";
-        return $"{bytes:N0} B";
-    }
-
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
         if (_shutdownComplete)
@@ -429,6 +595,8 @@ public partial class MainWindow : Window
             return;
         _closing = true;
         _timer.Stop();
+        GalleryPage.CancelPending();
+        _deviceWatcher?.Dispose();
         NetworkChange.NetworkAddressChanged -= OnAddressesChanged;
         KeepComputerAwake(false);
         _trayIcon.Visible = false;
@@ -440,6 +608,7 @@ public partial class MainWindow : Window
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
             if (_server is { } server)
             {
+                StoragePage.Detach();
                 server.BackupFinished -= OnBackupFinished;
                 await server.DisposeAsync();
             }

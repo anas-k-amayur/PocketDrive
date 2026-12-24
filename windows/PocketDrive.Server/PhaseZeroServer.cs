@@ -22,22 +22,49 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     public const int ProtocolVersion = 1;
     private readonly WebApplication app;
     private readonly LocalState state;
+    private readonly LocalDatabase database;
+    private readonly StorageDestination destinations;
+    private readonly UserFolders folders;
+    private readonly ThumbnailCache thumbnails;
     private readonly Pairing pairing;
     private readonly X509Certificate2 certificate;
     private readonly MediaBackups media;
     private readonly Transfers transfers;
+    private readonly LocationCopyEngine copyEngine;
+    private readonly CancellationTokenSource warmupCts = new();
+    private readonly SemaphoreSlim warmupGate = new(2);
     private readonly FixedWindowRateLimiter pairingLimit = RateLimiter(12);
     private readonly FixedWindowRateLimiter rejectedAuthLimit = RateLimiter(60);
 
-    private PhaseZeroServer(WebApplication app, LocalState state, Pairing pairing, X509Certificate2 certificate,
-        Guid serverId, IPAddress listenAddress)
+    private PhaseZeroServer(
+        WebApplication app,
+        LocalState state,
+        LocalDatabase database,
+        StorageDestination destinations,
+        UserFolders folders,
+        ThumbnailCache thumbnails,
+        Pairing pairing,
+        X509Certificate2 certificate,
+        Guid serverId,
+        IPAddress listenAddress,
+        MigrationReport migrationReport)
     {
         this.app = app;
         this.state = state;
+        this.database = database;
+        this.destinations = destinations;
+        this.folders = folders;
+        this.thumbnails = thumbnails;
         this.pairing = pairing;
         this.certificate = certificate;
-        media = new MediaBackups(state, new StorageDestination(state));
-        transfers = new Transfers(state, media);
+        MigrationReport = migrationReport;
+        media = new MediaBackups(database, destinations, folders, thumbnails);
+        transfers = new Transfers(state, database, media);
+        transfers.MediaFinalizedForThumbnail = (id, path, sha) => _ = WarmThumbnailInBackgroundAsync(id, path, sha);
+        copyEngine = new LocationCopyEngine(database, destinations, folders, media);
+        copyEngine.MediaFinalizedForThumbnail = (id, path, sha) => _ = WarmThumbnailInBackgroundAsync(id, path, sha);
+        copyEngine.CopyFinished += item => BackupFinishedRelay?.Invoke(item);
+        transfers.BackupFinished += item => BackupFinishedRelay?.Invoke(item);
         ServerId = serverId.ToString("D");
         ListenAddress = listenAddress;
         CertificateFingerprint = Convert.ToHexStringLower(certificate.GetCertHash(HashAlgorithmName.SHA256));
@@ -49,32 +76,113 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     public int Port { get; private set; }
     public IPAddress ListenAddress { get; }
     public string DataDirectory => state.DirectoryPath;
-    public BackupStorage GetStorage() => media.Destinations.Current().Storage;
+    public MigrationReport MigrationReport { get; }
     public Func<string, CancellationToken, Task<BackupThumbnail?>>? ThumbnailProvider { get; set; }
-    public void ConfigureStorage(string folder) => media.Destinations.Configure(folder);
-    public bool GetBackupDateGrouping(Guid destinationId) => media.Destinations.GroupsByDate(destinationId);
+
+    // Storage locations
+    public BackupStorage GetStorage() => destinations.Current().Storage;
+    public StorageLocationInfo ConfigureStorage(string folder, string? displayName = null) => destinations.Configure(folder, displayName);
+    public IReadOnlyList<StorageLocationInfo> ListLocations(bool refreshHealth = false) => destinations.ListLocations(refreshHealth);
+    public IReadOnlyList<StorageLocationInfo> RefreshStorageHealth()
+    {
+        var list = destinations.RefreshAllHealth();
+        copyEngine.OnStorageHealthRefreshed();
+        return list;
+    }
+    public void SelectLocation(Guid locationId) => destinations.SelectLocation(locationId);
+    public void RenameLocation(Guid locationId, string displayName) => destinations.RenameLocation(locationId, displayName);
+    public StorageLocationInfo RelinkLocation(Guid locationId, string newFolder, bool trustMarkerOrVolumeChange = false) =>
+        destinations.RelinkLocation(locationId, newFolder, trustMarkerOrVolumeChange);
+    public bool VerifyLocationMarker(Guid locationId) => destinations.VerifyMarker(locationId);
+    public bool GetBackupDateGrouping(Guid destinationId) => destinations.GroupsByDate(destinationId);
     public void SetBackupDateGrouping(Guid destinationId, bool groupByDate) =>
-        media.Destinations.ConfigureDateGrouping(destinationId, groupByDate);
-    public BackupActivity GetBackupActivity() => new(transfers.ActiveCount, media.Recent());
+        destinations.ConfigureDateGrouping(destinationId, groupByDate);
+
+    // Profiles and device folders
+    public IReadOnlyList<UserProfileInfo> ListProfiles(bool includeArchived = false) => folders.ListProfiles(includeArchived);
+    public UserProfileInfo CreateProfile(string displayName, Guid? preferredLocationId = null, bool groupByDate = true) =>
+        folders.CreateProfile(displayName, preferredLocationId, groupByDate);
+    public void RenameProfile(Guid profileId, string displayName) => folders.RenameProfile(profileId, displayName);
+    public void SetProfilePreferences(Guid profileId, Guid? preferredLocationId, bool groupByDate) =>
+        folders.SetProfilePreferences(profileId, preferredLocationId, groupByDate);
+    public IReadOnlyList<UserFolderInfo> ListFolders(Guid? profileId = null, bool includeArchived = false) =>
+        folders.ListFolders(profileId, includeArchived);
+    public UserFolderInfo CreateFolder(Guid profileId, string displayName, Guid? preferredLocationId = null, bool? groupByDate = null) =>
+        folders.CreateFolder(profileId, displayName, null, preferredLocationId, groupByDate);
+    public void RenameFolder(Guid folderId, string displayName) => folders.RenameFolder(folderId, displayName);
+    public void MoveFolderToProfile(Guid folderId, Guid targetProfileId) => folders.MoveFolderToProfile(folderId, targetProfileId);
+    public void SetFolderPreferences(Guid folderId, Guid? preferredLocationId, bool? groupByDate) =>
+        folders.SetFolderPreferences(folderId, preferredLocationId, groupByDate);
+    public void ArchiveFolder(Guid folderId, bool archived) => folders.ArchiveFolder(folderId, archived);
+
+    // Gallery and offline-capable metadata
+    public GalleryPage QueryGallery(GalleryQuery query) => media.QueryGallery(query);
+    public IReadOnlyList<string> ListAlbums(Guid? profileId = null, Guid? folderId = null) => media.ListAlbums(profileId, folderId);
+    public GalleryItemView? GetAssetDetail(Guid assetId) => media.GetAssetDetail(assetId);
+    public Task<BackupThumbnail?> GetAssetThumbnailAsync(Guid assetId, CancellationToken cancellationToken = default) =>
+        media.GetAssetThumbnailAsync(assetId, ThumbnailProvider, cancellationToken);
+    public string? GetLiveFilePath(Guid replicaId) => media.GetLiveFilePath(replicaId);
+    public Task<(bool Ok, string Message, ReplicaInfo? Updated)> VerifyReplicaNowAsync(Guid replicaId, CancellationToken cancellationToken = default) =>
+        media.VerifyReplicaNowAsync(replicaId, cancellationToken);
+    public ThumbnailCacheStats GetThumbnailCacheStats() => thumbnails.GetStats();
+    public void ClearThumbnailCache() => thumbnails.Clear();
+
+    // Cross-location copy engine (Phase 4 — never modifies or deletes source backups)
+    public CopyPlanSummary PreviewCopyPlan(Guid sourceLocationId, Guid targetLocationId, Guid? folderId = null) =>
+        copyEngine.PreviewPlan(sourceLocationId, targetLocationId, folderId);
+    public int QueueCopyBatch(Guid sourceLocationId, Guid targetLocationId, Guid? folderId = null, bool startImmediately = true) =>
+        copyEngine.QueueCopyBatch(sourceLocationId, targetLocationId, folderId, startImmediately);
+    public Task RunCopyJobsToIdleAsync(CancellationToken cancellationToken = default) =>
+        copyEngine.RunPendingToIdleAsync(cancellationToken);
+    public void PauseCopyJobs() => copyEngine.PauseAll();
+    public void ResumeCopyJobs() => copyEngine.ResumeAll();
+    public void CancelCopyJob(Guid jobId) => copyEngine.CancelJob(jobId);
+    public void CancelAllPendingCopyJobs() => copyEngine.CancelAllPending();
+    public CopyBatchSummary GetCopySummary() => copyEngine.GetSummary();
+    public IReadOnlyList<CopyJobView> ListCopyJobs(int limit = 100, string? stateFilter = null) =>
+        copyEngine.ListJobs(limit, stateFilter);
+    public event Action? CopyProgressChanged
+    {
+        add => copyEngine.ProgressChanged += value;
+        remove => copyEngine.ProgressChanged -= value;
+    }
+
+    // Activity and pairing
+    private event Action<BackupHistoryItem>? BackupFinishedRelay;
+    public BackupActivity GetBackupActivity() => new(transfers.ActiveCount + copyEngine.ActiveCount, media.Recent());
     public event Action<BackupHistoryItem> BackupFinished
     {
-        add => transfers.BackupFinished += value;
-        remove => transfers.BackupFinished -= value;
+        add => BackupFinishedRelay += value;
+        remove => BackupFinishedRelay -= value;
     }
     public int DeviceCount => pairing.DeviceCount;
     public string CreatePairingCode() => CreatePairingSession().Token;
-    public PairingSession CreatePairingSession() => pairing.CreateSession();
+    public PairingSession CreatePairingSession(Guid? targetFolderId = null, Guid? targetProfileId = null) =>
+        pairing.CreateSession(targetFolderId, targetProfileId);
     public bool HasActivePairingSession => pairing.HasActiveSession;
-    public IReadOnlyList<TrustedDevice> GetTrustedDevices() => pairing.GetTrustedDevices();
+    public IReadOnlyList<TrustedDevice> GetTrustedDevices(bool includeRevoked = false) => pairing.GetTrustedDevices(includeRevoked);
+    public bool RevokeDevice(Guid deviceId) => pairing.RevokeDevice(deviceId);
     public int RevokeAllDevices() => pairing.RevokeAll();
+    public void RenameDevice(Guid deviceId, string newName) => pairing.RenameDevice(deviceId, newName);
+    public void AssignDeviceFolder(Guid deviceId, Guid folderId) => pairing.AssignDeviceFolder(deviceId, folderId);
+
+    public static Task<PhaseZeroServer> StartAsync(string stateDirectory, IPAddress listenAddress, int port,
+        CancellationToken cancellationToken = default) =>
+        StartAsync(stateDirectory, listenAddress, port, legacyPhase0Directory: null, cancellationToken);
 
     public static async Task<PhaseZeroServer> StartAsync(string stateDirectory, IPAddress listenAddress, int port,
-        CancellationToken cancellationToken = default)
+        string? legacyPhase0Directory, CancellationToken cancellationToken = default)
     {
         if ((!IPAddress.Any.Equals(listenAddress) && !IsLocalV4(listenAddress)) || port is < 0 or > 65535)
             throw new ArgumentException("Use a private, link-local or loopback IPv4 address, or bind local IPv4 automatically.");
 
+        var copiedFromPhase0 = false;
+        if (!string.IsNullOrWhiteSpace(legacyPhase0Directory))
+            copiedFromPhase0 = LocalState.CopyLegacyPhase0IfNeeded(stateDirectory, legacyPhase0Directory);
+
         var localState = new LocalState(stateDirectory);
+        LocalDatabase? database = null;
+        StorageDestination? destinations = null;
         X509Certificate2? identity = null;
         PhaseZeroServer? server = null;
         try
@@ -82,7 +190,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             identity = localState.LoadCertificate();
             var now = DateTime.UtcNow;
             if (now < identity.NotBefore.ToUniversalTime() || now > identity.NotAfter.ToUniversalTime())
-                throw new InvalidOperationException("The test certificate is outside its validity period. Check the Windows clock.");
+                throw new InvalidOperationException("The server certificate is outside its validity period. Check the Windows clock.");
 
             const string serverFilename = "server.json";
             var serverIdentity = localState.Read<ServerIdentity>(serverFilename);
@@ -92,7 +200,16 @@ public sealed class PhaseZeroServer : IAsyncDisposable
                 localState.Write(serverFilename, serverIdentity);
             }
 
-            var paired = new Pairing(localState);
+            database = new LocalDatabase(localState.PathFor("pocketdrive.db"));
+            var migrationReport = LegacyMigration.RunIfNeeded(localState, database, copiedFromPhase0);
+            destinations = new StorageDestination(localState, database, serverIdentity.Id);
+            var folders = new UserFolders(database, destinations);
+            var thumbnails = new ThumbnailCache(localState);
+            var paired = new Pairing(database, folders);
+
+            // Refresh location health once at startup (without crashing if external disks are absent).
+            destinations.RefreshAllHealth();
+
             var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
             {
                 Args = [],
@@ -125,7 +242,8 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             });
 
             var app = builder.Build();
-            server = new PhaseZeroServer(app, localState, paired, identity, serverIdentity.Id, listenAddress);
+            server = new PhaseZeroServer(app, localState, database, destinations, folders, thumbnails,
+                paired, identity, serverIdentity.Id, listenAddress, migrationReport);
             server.MapEndpoints();
             await app.StartAsync(cancellationToken);
             server.Port = new Uri(app.Urls.Single()).Port;
@@ -137,11 +255,33 @@ public sealed class PhaseZeroServer : IAsyncDisposable
                 await server.DisposeAsync();
             else
             {
+                destinations?.Dispose();
+                database?.Dispose();
                 identity?.Dispose();
                 localState.Dispose();
             }
             throw;
         }
+    }
+
+    private async Task WarmThumbnailInBackgroundAsync(Guid assetId, string filePath, string sha256)
+    {
+        if (ThumbnailProvider is null || warmupCts.IsCancellationRequested)
+            return;
+        try
+        {
+            await warmupGate.WaitAsync(warmupCts.Token);
+            try
+            {
+                await media.WarmThumbnailAsync(assetId, filePath, sha256, ThumbnailProvider, warmupCts.Token);
+            }
+            finally
+            {
+                warmupGate.Release();
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
 
     private void MapEndpoints()
@@ -188,15 +328,15 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         trusted.AddEndpointFilter(async (invocation, next) =>
         {
             var context = invocation.HttpContext;
-            var owner = pairing.Authenticate(context.Request.Headers.Authorization);
-            if (owner is null)
+            var auth = pairing.Authenticate(context.Request.Headers.Authorization);
+            if (auth is null)
             {
                 using var lease = rejectedAuthLimit.AttemptAcquire();
                 return Results.Problem(statusCode: lease.IsAcquired ? 401 : 429,
                     title: lease.IsAcquired ? "Pair this device on Windows." : "Wait before retrying authentication.");
             }
 
-            context.Items[typeof(Pairing)] = owner.Value;
+            context.Items[typeof(AuthenticatedDevice)] = auth;
             return await next(invocation);
         });
         trusted.MapPost("/poc/echo", async (HttpContext context) =>
@@ -212,39 +352,133 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             LimitJsonBody(context, 16 * 1024);
             var request = await context.Request.ReadFromJsonAsync<TransferRequest>(context.RequestAborted);
             return request?.Size is long size
-                ? await transfers.Create(Owner(context), size, request.Sha256, request.Media, context.RequestAborted)
+                ? await transfers.Create(Auth(context), size, request.Sha256, request.Media, context.RequestAborted)
                 : Results.Problem(statusCode: 400, title: "Specify the file size and SHA-256 digest.");
         });
         trusted.MapGet("/transfers/{id:guid}", (Guid id, HttpContext context) =>
-            transfers.Get(Owner(context), id, context.RequestAborted));
+            transfers.Get(Auth(context), id, context.RequestAborted));
         trusted.MapPut("/transfers/{id:guid}/chunks/{index:long}", (Guid id, long index, HttpContext context) =>
-            transfers.Put(Owner(context), id, index, context.Request, context.RequestAborted));
+            transfers.Put(Auth(context), id, index, context.Request, context.RequestAborted));
         trusted.MapPost("/transfers/{id:guid}/complete", (Guid id, HttpContext context) =>
-            transfers.Complete(Owner(context), id, context.RequestAborted));
+            transfers.Complete(Auth(context), id, context.RequestAborted));
         trusted.MapGet("/transfers/{id:guid}/download", (Guid id, HttpContext context) =>
-            transfers.Download(Owner(context), id, context.RequestAborted));
+            transfers.Download(Auth(context), id, context.RequestAborted));
         trusted.MapPost("/transfers/{id:guid}/cancel", (Guid id, HttpContext context) =>
-            transfers.Cancel(Owner(context), id, context.RequestAborted));
+            transfers.Cancel(Auth(context), id, context.RequestAborted));
+
         trusted.MapGet("/storage", () => Results.Ok(GetStorage()));
-        trusted.MapGet("/backup/status", (HttpContext context) => media.Status(Owner(context)));
-        trusted.MapGet("/backup/history", (HttpContext context) => media.History(Owner(context)));
+        trusted.MapGet("/storage/locations", (int? offset, int? limit) =>
+        {
+            var skip = Math.Max(0, offset ?? 0);
+            var take = Math.Clamp(limit ?? 50, 1, 100);
+            var all = destinations.ListLocations(refreshHealth: false);
+            var page = all.Skip(skip).Take(take).Select(l => new
+            {
+                id = l.Id,
+                name = l.DisplayName,
+                kind = l.Kind,
+                volumeLabel = l.VolumeLabel,
+                lastMountPath = l.LastMountPath,
+                filesystem = l.Filesystem,
+                available = l.Health == LocationHealth.Available,
+                health = l.Health.ToWire(),
+                isSelected = l.IsSelected,
+                capacityBytes = l.CapacityBytes,
+                freeBytes = l.FreeBytes,
+                lastSeenAt = l.LastSeenAt,
+                replicaCount = l.ReplicaCount,
+                totalBytes = l.TotalBytes
+            }).ToArray();
+            return Results.Ok(new { offset = skip, limit = take, total = all.Count, hasMore = skip + page.Length < all.Count, locations = page });
+        });
+
+        trusted.MapGet("/storage/copy-jobs", (HttpContext context, int? limit, string? state) =>
+        {
+            var auth = Auth(context);
+            var take = Math.Clamp(limit ?? 50, 1, 100);
+            var jobs = copyEngine.ListJobs(take, state, auth.ActiveFolderId)
+                .Select(j => new
+                {
+                    jobId = j.JobId,
+                    assetId = j.AssetId,
+                    assetName = j.AssetName,
+                    sourceLocationId = j.SourceLocationId,
+                    sourceLocationName = j.SourceLocationName,
+                    targetLocationId = j.TargetLocationId,
+                    targetLocationName = j.TargetLocationName,
+                    state = j.State,
+                    bytesCopied = j.BytesCopied,
+                    size = j.Size,
+                    skippedDuplicate = j.SkippedDuplicate,
+                    error = j.Error,
+                    updatedAt = j.UpdatedAt
+                }).ToArray();
+            return Results.Ok(new { summary = copyEngine.GetSummary(auth.ActiveFolderId), jobs });
+        });
+
+        trusted.MapGet("/folders", (HttpContext context, int? offset, int? limit) =>
+        {
+            var auth = Auth(context);
+            var skip = Math.Max(0, offset ?? 0);
+            var take = Math.Clamp(limit ?? 50, 1, 100);
+            // Keep strict device-folder isolation: return the device's authorized folder.
+            var authorized = folders.ListFolders(includeArchived: true)
+                .Where(f => f.FolderId == auth.ActiveFolderId)
+                .ToArray();
+            var page = authorized.Skip(skip).Take(take).Select(f => new
+            {
+                folderId = f.FolderId,
+                profileId = f.ProfileId,
+                profileName = f.ProfileName,
+                displayName = f.DisplayName,
+                preferredLocationId = f.PreferredLocationId,
+                groupByDate = f.GroupByDate,
+                assetCount = f.AssetCount,
+                verifiedCount = f.VerifiedCount,
+                offlineCount = f.OfflineCount,
+                missingCount = f.MissingCount,
+                totalBytes = f.TotalBytes
+            }).ToArray();
+            return Results.Ok(new { offset = skip, limit = take, total = authorized.Length, hasMore = skip + page.Length < authorized.Length, folders = page });
+        });
+
+        trusted.MapGet("/backup/status", (HttpContext context) => media.Status(Auth(context).ActiveFolderId));
+        trusted.MapGet("/backup/history", (HttpContext context) => media.History(Auth(context).ActiveFolderId));
         trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile) =>
-            media.Manifest(Owner(context), after ?? 0, limit ?? 250, includeMissing: true, reconcile ?? true, context.RequestAborted));
+            media.Manifest(Auth(context).ActiveFolderId, after ?? 0, limit ?? 250, includeMissing: true,
+                reconcile ?? true, context.RequestAborted));
         trusted.MapPost("/backup/verify", async (HttpContext context) =>
         {
             LimitJsonBody(context);
             var request = await context.Request.ReadFromJsonAsync<VerifyRequest>(context.RequestAborted);
             return request is null || request.Id == Guid.Empty || request.DestinationId == Guid.Empty
                 ? Results.Problem(statusCode: 400, title: "Specify the file and destination identifiers.")
-                : await media.Verify(Owner(context), request.Id, request.DestinationId, context.RequestAborted);
+                : await media.Verify(Auth(context).ActiveFolderId, request.Id, request.DestinationId, context.RequestAborted);
         });
-        trusted.MapGet("/media", (HttpContext context, long? after, int? limit) =>
-            media.Manifest(Owner(context), after ?? 0, limit ?? 250, includeMissing: false, reconcile: !after.HasValue || after == 0,
-                context.RequestAborted));
-        trusted.MapGet("/media/{id:guid}/download", (Guid id, HttpContext context) => media.Download(Owner(context), id, attachment: true));
-        trusted.MapGet("/media/{id:guid}/stream", (Guid id, HttpContext context) => media.Download(Owner(context), id, attachment: false));
+        trusted.MapGet("/media", async (HttpContext context, long? after, int? limit, Guid? folderId, Guid? locationId, bool? includeOffline) =>
+        {
+            var auth = Auth(context);
+            if (folderId is { } requestedFolder && requestedFolder != auth.ActiveFolderId)
+                return Results.Problem(statusCode: 403, title: "Access to this folder is not authorized for this device.");
+            var offline = includeOffline ?? false;
+            return await media.Manifest(
+                auth.ActiveFolderId,
+                after ?? 0,
+                limit ?? 250,
+                includeMissing: false,
+                reconcile: !offline && (!after.HasValue || after == 0),
+                context.RequestAborted,
+                locationIdFilter: locationId,
+                includeOffline: offline);
+        });
+        trusted.MapGet("/media/{id:guid}/locations", (Guid id, HttpContext context) =>
+            media.AssetLocations(Auth(context).ActiveFolderId, id));
+        trusted.MapGet("/media/{id:guid}/download", (Guid id, HttpContext context) =>
+            media.Download(Auth(context).ActiveFolderId, id, attachment: true));
+        trusted.MapGet("/media/{id:guid}/stream", (Guid id, HttpContext context) =>
+            media.Download(Auth(context).ActiveFolderId, id, attachment: false));
         trusted.MapGet("/media/{id:guid}/thumbnail", (Guid id, HttpContext context) =>
-            media.Thumbnail(Owner(context), id, ThumbnailProvider, context.RequestAborted));
+            media.Thumbnail(Auth(context).ActiveFolderId, id, ThumbnailProvider, context.RequestAborted));
         app.MapFallback(() => Results.Problem(statusCode: 404, title: "Endpoint unavailable."));
     }
 
@@ -257,7 +491,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             throw new BadHttpRequestException("Expected application/json.", 415);
     }
 
-    private static Guid Owner(HttpContext context) => (Guid)context.Items[typeof(Pairing)]!;
+    private static AuthenticatedDevice Auth(HttpContext context) => (AuthenticatedDevice)context.Items[typeof(AuthenticatedDevice)]!;
     private static FixedWindowRateLimiter RateLimiter(int permits) => new(new FixedWindowRateLimiterOptions
     {
         PermitLimit = permits,
@@ -276,6 +510,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        warmupCts.Cancel();
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -286,8 +521,13 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             try { await app.DisposeAsync(); }
             finally
             {
+                copyEngine.Dispose();
+                warmupGate.Dispose();
+                warmupCts.Dispose();
                 rejectedAuthLimit.Dispose();
                 pairingLimit.Dispose();
+                destinations.Dispose();
+                database.Dispose();
                 certificate.Dispose();
                 state.Dispose();
             }

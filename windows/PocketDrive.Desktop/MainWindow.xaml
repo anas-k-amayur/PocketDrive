@@ -1,90 +1,173 @@
 <Window x:Class="PocketDrive.Desktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="PocketDrive" Icon="PocketDrive.ico" Width="925" Height="710" MinWidth="720" MinHeight="520"
+        xmlns:views="clr-namespace:PocketDrive.Desktop.Views"
+        Title="PocketDrive" Icon="PocketDrive.ico" Width="1160" Height="780" MinWidth="820" MinHeight="580"
         Background="#F4F7FA" WindowStartupLocation="CenterScreen">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="26,22">
-            <DockPanel Margin="0,0,0,18" LastChildFill="True">
-                <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right">
-                    <Button Content="Minimize to tray" Click="Minimize_Click" Margin="0" />
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="196" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column="0" Background="#FFFFFF" BorderBrush="#D9E1EB" BorderThickness="0,0,1,0" Padding="14,20">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Bottom">
+                    <Button Content="Minimize to tray" Click="Minimize_Click" Margin="0" HorizontalAlignment="Stretch" />
                 </StackPanel>
                 <StackPanel>
-                    <TextBlock Text="PocketDrive" FontSize="30" FontWeight="SemiBold" />
-                    <TextBlock x:Name="ServerStatus" Text="Starting the backup server…" AutomationProperties.LiveSetting="Polite"
-                               Style="{StaticResource SubtleText}" Margin="0,4,0,0" />
-                    <Button x:Name="StartButton" Content="Retry server startup" Click="Retry_Click" Visibility="Collapsed"
-                            HorizontalAlignment="Left" />
+                    <TextBlock Text="PocketDrive" FontSize="22" FontWeight="SemiBold" Margin="6,0,0,4" />
+                    <TextBlock x:Name="NavServerState" Text="Starting…" FontSize="11" Style="{StaticResource SubtleText}" Margin="6,0,0,18" />
+                    <Button x:Name="NavOverview" Content="Overview" Style="{StaticResource NavButtonActive}" Click="Nav_Click" Tag="overview" />
+                    <Button x:Name="NavGallery" Content="Gallery" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="gallery" />
+                    <Button x:Name="NavFolders" Content="Folders" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="folders" />
+                    <Button x:Name="NavStorage" Content="Storage Locations" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="storage" />
+                    <Button x:Name="NavDevices" Content="Devices &amp; Pairing" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="devices" />
+                    <Button x:Name="NavSettings" Content="Settings" Style="{StaticResource NavButton}" Click="Nav_Click" Tag="settings" />
                 </StackPanel>
             </DockPanel>
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="1.05*" />
-                    <ColumnDefinition Width="16" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Border Grid.Column="0" Style="{StaticResource Card}">
+        </Border>
+
+        <Grid Grid.Column="1" Margin="22,18">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <StackPanel Grid.Row="0" Margin="0,0,0,12">
+                <TextBlock x:Name="ServerStatus" Text="Starting the backup server…" AutomationProperties.LiveSetting="Polite"
+                           Style="{StaticResource SubtleText}" />
+                <Button x:Name="StartButton" Content="Retry server startup" Click="Retry_Click" Visibility="Collapsed"
+                        HorizontalAlignment="Left" Margin="0,6,0,0" />
+            </StackPanel>
+
+            <Grid Grid.Row="1">
+                <!-- Overview -->
+                <ScrollViewer x:Name="OverviewPage" VerticalScrollBarVisibility="Auto">
                     <StackPanel>
-                        <TextBlock Text="Pair a phone" Style="{StaticResource SectionTitle}" />
-                        <TextBlock Text="Connect both devices to a reachable local network, then open Scan QR Code in PocketDrive on Android."
-                                   Style="{StaticResource SubtleText}" />
-                        <Grid Margin="0,14,0,12" Height="276">
-                            <Image x:Name="PairingQr" Width="276" Height="276" Stretch="Uniform"
-                                   RenderOptions.BitmapScalingMode="NearestNeighbor"
-                                   AutomationProperties.Name="PocketDrive Android pairing QR code" />
-                            <TextBlock x:Name="PairingPlaceholder" Text="Waiting for the backup server"
-                                       TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                       Style="{StaticResource SubtleText}" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.05*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <TextBlock Text="Pair a phone" Style="{StaticResource SectionTitle}" />
+                                    <TextBlock Text="Connect both devices to a reachable local network, then scan this QR code in PocketDrive on Android."
+                                               Style="{StaticResource SubtleText}" />
+                                    <Grid Margin="0,12,0,10" Height="240">
+                                        <Image x:Name="PairingQr" Width="240" Height="240" Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="NearestNeighbor"
+                                               AutomationProperties.Name="PocketDrive Android pairing QR code" />
+                                        <TextBlock x:Name="PairingPlaceholder" Text="Waiting for the backup server"
+                                                   TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                   Style="{StaticResource SubtleText}" />
+                                    </Grid>
+                                    <TextBlock x:Name="PairingStatus" Style="{StaticResource SubtleText}" AutomationProperties.LiveSetting="Polite" />
+                                    <WrapPanel Margin="0,8,0,0">
+                                        <Button x:Name="PairButton" Content="Generate new QR code" Click="NewQr_Click" IsEnabled="False"
+                                                Style="{StaticResource PrimaryButton}" />
+                                        <Button Content="Advanced pairing…" Click="OpenDevices_Click" />
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <StackPanel Grid.Column="2">
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Text="Active backup destination" Style="{StaticResource SectionTitle}" />
+                                        <TextBlock x:Name="DestinationStatus" Text="Starting…" Style="{StaticResource SubtleText}"
+                                                   AutomationProperties.LiveSetting="Polite" />
+                                        <ProgressBar x:Name="StorageUsage" Maximum="100" Height="7" Margin="0,10,0,8" Visibility="Collapsed"
+                                                     AutomationProperties.Name="Storage used" />
+                                        <TextBlock x:Name="StorageCapacity" Style="{StaticResource SubtleText}" />
+                                        <WrapPanel Margin="0,8,0,0">
+                                            <Button x:Name="ChooseFolderButton" Content="Choose destination folder" Click="ChooseFolder_Click"
+                                                    IsEnabled="False" />
+                                            <Button Content="Manage locations" Click="OpenStorage_Click" />
+                                        </WrapPanel>
+                                        <CheckBox x:Name="DateFoldersCheckBox" Content="Use year and month folders" IsChecked="True"
+                                                  IsEnabled="False" Click="DateFolders_Click" Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Text="Library overview" Style="{StaticResource SectionTitle}" />
+                                        <TextBlock x:Name="LibrarySummaryText" Text="Loading metadata…" Style="{StaticResource SubtleText}" />
+                                        <Button Content="Open Gallery" Click="OpenGallery_Click" Style="{StaticResource PrimaryButton}"
+                                                HorizontalAlignment="Left" Margin="0,10,0,0" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource Card}">
+                                    <StackPanel>
+                                        <TextBlock Text="Paired devices" Style="{StaticResource SectionTitle}" />
+                                        <TextBlock x:Name="DeviceStatus" Text="No paired devices" Style="{StaticResource SubtleText}" />
+                                        <ItemsControl x:Name="Devices" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
                         </Grid>
-                        <TextBlock x:Name="PairingStatus" Style="{StaticResource SubtleText}" AutomationProperties.LiveSetting="Polite" />
-                        <Button x:Name="PairButton" Content="Generate new QR code" Click="NewQr_Click" IsEnabled="False"
-                                Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,8,8,0" />
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Backup activity" Style="{StaticResource SectionTitle}" />
+                                <TextBlock x:Name="ActivityStatus" Text="No active backups" Style="{StaticResource SubtleText}"
+                                           AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock x:Name="HistoryStatus" Text="No completed backups" Style="{StaticResource SubtleText}" Margin="0,4,0,0" />
+                                <ItemsControl x:Name="History" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
-                </Border>
-                <StackPanel Grid.Column="2">
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <TextBlock Text="Backup destination" Style="{StaticResource SectionTitle}" />
-                            <TextBlock x:Name="DestinationStatus" Text="Starting…" Style="{StaticResource SubtleText}"
-                                       AutomationProperties.LiveSetting="Polite" />
-                            <ProgressBar x:Name="StorageUsage" Maximum="100" Height="7" Margin="0,10,0,8" Visibility="Collapsed"
-                                         AutomationProperties.Name="Storage used" />
-                            <TextBlock x:Name="StorageCapacity" Style="{StaticResource SubtleText}" />
-                            <Button x:Name="ChooseFolderButton" Content="Choose destination folder" Click="ChooseFolder_Click"
-                                    IsEnabled="False" HorizontalAlignment="Left" Margin="0,8,8,0" />
-                            <CheckBox x:Name="DateFoldersCheckBox" Content="Use year and month folders" IsChecked="True"
-                                      IsEnabled="False" Click="DateFolders_Click" Margin="0,10,0,0" />
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <TextBlock Text="Network addresses" Style="{StaticResource SectionTitle}" />
-                            <TextBlock x:Name="AddressStatus" Style="{StaticResource SubtleText}" Text="Checking local interfaces…" />
-                            <ItemsControl x:Name="Addresses" Margin="0,4,0,0" />
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <TextBlock Text="Paired devices" Style="{StaticResource SectionTitle}" />
-                            <TextBlock x:Name="DeviceStatus" Text="No paired devices" Style="{StaticResource SubtleText}" />
-                            <ItemsControl x:Name="Devices" />
-                            <Button x:Name="RevokeButton" Content="Revoke all devices" Click="Revoke_Click" IsEnabled="False"
-                                    HorizontalAlignment="Left" Margin="0,8,8,0" />
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
+                </ScrollViewer>
+
+                <!-- Gallery -->
+                <views:GalleryView x:Name="GalleryPage" Visibility="Collapsed" />
+
+                <!-- Folders -->
+                <views:FoldersView x:Name="FoldersPage" Visibility="Collapsed" />
+
+                <!-- Storage Locations -->
+                <views:StorageLocationsView x:Name="StoragePage" Visibility="Collapsed" />
+
+                <!-- Devices & Pairing -->
+                <views:DevicesView x:Name="DevicesPage" Visibility="Collapsed" />
+
+                <!-- Settings -->
+                <ScrollViewer x:Name="SettingsPage" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                    <StackPanel>
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Network addresses" Style="{StaticResource SectionTitle}" />
+                                <TextBlock x:Name="AddressStatus" Style="{StaticResource SubtleText}" Text="Checking local interfaces…" />
+                                <ItemsControl x:Name="Addresses" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Application data &amp; cache" Style="{StaticResource SectionTitle}" />
+                                <TextBlock x:Name="DataPathText" Style="{StaticResource SubtleText}" />
+                                <TextBlock x:Name="MigrationSummaryText" Style="{StaticResource SubtleText}" Margin="0,6,0,0" />
+                                <TextBlock x:Name="ThumbCacheText" Style="{StaticResource SubtleText}" Margin="0,6,0,0" />
+                                <WrapPanel Margin="0,10,0,0">
+                                    <Button Content="Open data folder" Click="OpenDataFolder_Click" />
+                                    <Button x:Name="ClearThumbCacheButton" Content="Clear thumbnail cache" Click="ClearThumbCache_Click" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Startup" Style="{StaticResource SectionTitle}" />
+                                <CheckBox x:Name="StartupCheckBox" Content="Start PocketDrive with Windows" Click="Startup_Click" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
             </Grid>
-            <Border Style="{StaticResource Card}">
-                <StackPanel>
-                    <TextBlock Text="Backup activity" Style="{StaticResource SectionTitle}" />
-                    <TextBlock x:Name="ActivityStatus" Text="No active backups" Style="{StaticResource SubtleText}"
-                               AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock x:Name="HistoryStatus" Text="No completed backups" Style="{StaticResource SubtleText}" Margin="0,4,0,0" />
-                    <ItemsControl x:Name="History" Margin="0,4,0,0" />
-                </StackPanel>
-            </Border>
-            <CheckBox x:Name="StartupCheckBox" Content="Start PocketDrive with Windows" Click="Startup_Click"
-                      Margin="2,1,0,8" />
-        </StackPanel>
-    </ScrollViewer>
+        </Grid>
+    </Grid>
 </Window>

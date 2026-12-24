@@ -27,14 +27,23 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
-class RemoteLibrary(private val activity: Activity, private val work: (() -> Unit) -> Unit) {
-    fun show(session: ConnectedServer, entries: List<RemoteMedia>, local: Set<String>) {
+class RemoteLibrary(
+    private val activity: Activity,
+    private val diskCache: RemoteThumbnailCache,
+    private val work: (() -> Unit) -> Unit,
+) {
+    fun show(
+        session: ConnectedServer?,
+        entries: List<RemoteMedia>,
+        locations: Map<String, StorageLocation>,
+        local: Set<String>,
+    ) {
         val list = ListView(activity)
         val thumbnails = Executors.newFixedThreadPool(2)
         val cache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
             override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
         }
-        val api = session.open()
+        val api = session?.open()
         val missing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         list.adapter = object : BaseAdapter() {
             override fun getCount() = entries.size
@@ -51,47 +60,92 @@ class RemoteLibrary(private val activity: Activity, private val work: (() -> Uni
                 val image = row.getChildAt(0) as ImageView
                 val id = item.id
                 row.tag = id
-                (row.getChildAt(1) as TextView).text = "${item.name}\n${if (id in local) "Local · Verified backup" else "Server only"} · ${item.album}"
-                val cached = cache.get(id)
+                val loc = locations[item.locationId]
+                val locText = if (loc != null) {
+                    val state = if (session != null && loc.available) "Available" else "${loc.healthLabel()} (Offline)"
+                    "${loc.friendlyMount()} · $state"
+                } else if (session == null) "Offline metadata" else "Backup location"
+                val presence = if (id in local) "Local · Verified backup" else "Server only"
+                (row.getChildAt(1) as TextView).text = "${item.name}\n$presence · ${item.album}\n$locText"
+                val cached = cache.get(item.hash)
                 image.setImageBitmap(cached)
-                if (cached == null && !missing.contains(id) && !thumbnails.isShutdown) thumbnails.execute {
-                    val loaded = runCatching { api.thumbnail(id).use { BitmapFactory.decodeStream(it.body?.byteStream()) } }.getOrNull()
-                    if (loaded == null) missing.add(id) else {
-                        cache.put(id, loaded)
-                        activity.runOnUiThread { if (row.tag == id) image.setImageBitmap(loaded) }
+                if (cached == null && !missing.contains(item.hash) && !thumbnails.isShutdown) {
+                    thumbnails.execute {
+                        val loaded = diskCache.get(item.hash) ?: if (api != null) {
+                            runCatching {
+                                api.thumbnail(id).use { resp ->
+                                    val bytes = resp.body?.bytes() ?: return@use null
+                                    diskCache.save(item.hash, bytes)
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                }
+                            }.getOrNull()
+                        } else null
+                        if (loaded == null) missing.add(item.hash) else {
+                            cache.put(item.hash, loaded)
+                            activity.runOnUiThread { if (row.tag == id) image.setImageBitmap(loaded) }
+                        }
                     }
                 }
                 return row
             }
         }
-        list.setOnItemClickListener { _, _, index, _ -> open(session, entries[index]) }
-        AlertDialog.Builder(activity).setTitle("Backup library").apply {
-            if (entries.isEmpty()) setMessage("There are no verified backups in this destination.") else setView(list)
+        list.setOnItemClickListener { _, _, index, _ ->
+            val item = entries[index]
+            open(session, item, locations[item.locationId])
+        }
+        val title = if (session != null) "Backup library" else "Backup library (Offline cache)"
+        AlertDialog.Builder(activity).setTitle(title).apply {
+            if (entries.isEmpty()) setMessage("There are no cached or verified backups yet.") else setView(list)
         }.setNegativeButton("Close", null).create().apply {
-            setOnDismissListener { thumbnails.shutdownNow(); api.close(); cache.evictAll() }
+            setOnDismissListener { thumbnails.shutdownNow(); api?.close(); cache.evictAll() }
             show()
         }
     }
 
-    private fun open(session: ConnectedServer, item: RemoteMedia) {
+    private fun open(session: ConnectedServer?, item: RemoteMedia, loc: StorageLocation?) {
+        val locAvailable = session != null && (loc?.available == true || session.storage.optBoolean("available", false))
         val dialog = AlertDialog.Builder(activity).setTitle(item.name).create()
+        val locLabel = loc?.let { "${it.friendlyMount()} · ${if (session != null) it.healthLabel() else "Drive offline"}" }
+            ?: if (session == null) "Windows server offline" else "Unknown location"
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(TextView(activity).apply {
-                text = "${item.album} · ${android.text.format.Formatter.formatFileSize(activity, item.size)}"
+                text = "${item.album} · ${android.text.format.Formatter.formatFileSize(activity, item.size)}\nLocation: $locLabel"
             })
         }
         dialog.setView(body)
         dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Close") { _, _ -> }
-        dialog.setButton(AlertDialog.BUTTON_POSITIVE, "Restore to gallery") { _, _ ->
-            work {
-                restore(session, item)
-                activity.runOnUiThread {
-                    android.widget.Toast.makeText(activity, "Restored ${item.name}", android.widget.Toast.LENGTH_SHORT).show()
+        if (locAvailable && session != null) {
+            dialog.setButton(AlertDialog.BUTTON_POSITIVE, "Restore to gallery") { _, _ ->
+                work {
+                    restore(session, item)
+                    activity.runOnUiThread {
+                        android.widget.Toast.makeText(activity, "Restored ${item.name}", android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
         val height = (300 * activity.resources.displayMetrics.density).toInt()
+        if (!locAvailable || session == null) {
+            val preview = ImageView(activity).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+            val note = TextView(activity).apply {
+                text = "Previously backed up to ${loc?.friendlyMount() ?: "external storage"}. Drive or server is currently unavailable — showing cached preview."
+            }
+            body.addView(note)
+            body.addView(preview, ViewGroup.LayoutParams.MATCH_PARENT, height)
+            work {
+                val bmp = diskCache.get(item.hash)
+                activity.runOnUiThread {
+                    if (dialog.isShowing) {
+                        preview.setImageBitmap(bmp)
+                        if (bmp == null) note.append("\nNo cached thumbnail stored yet.")
+                    }
+                }
+            }
+            dialog.show()
+            return
+        }
+
         if (item.mime.startsWith("video/")) {
             val surface = SurfaceView(activity)
             val player = MediaPlayer()
@@ -136,7 +190,7 @@ class RemoteLibrary(private val activity: Activity, private val work: (() -> Uni
                         }
                         api.media(item.id).use { BitmapFactory.decodeStream(it.body?.byteStream(), null, options) }
                     }
-                }.getOrNull()
+                }.getOrNull() ?: diskCache.get(item.hash)
                 activity.runOnUiThread {
                     if (dialog.isShowing) {
                         photo.setImageBitmap(image)

@@ -319,9 +319,9 @@ class MainActivity : Activity() {
                 Filter.ALL -> true
                 Filter.PHOTOS -> !media.isVideo
                 Filter.VIDEOS -> media.isVideo
-                Filter.BACKED -> panel.status(media) == "backed_up"
-                Filter.UNBACKED -> panel.status(media) in setOf("not_backed_up", "modified")
-                Filter.PENDING -> panel.status(media) != "backed_up"
+                Filter.BACKED -> panel.status(media) in setOf("backed_up", "backed_up_offline")
+                Filter.UNBACKED -> panel.status(media) in setOf("not_backed_up", "modified", "missing_on_destination")
+                Filter.PENDING -> panel.status(media) !in setOf("backed_up", "backed_up_offline")
                 Filter.FAILED -> panel.status(media) == "failed"
             }
         }
@@ -471,7 +471,7 @@ class MainActivity : Activity() {
         fun bind(items: List<LocalMedia>) {
             val item = items.first()
             name.text = item.album
-            val backed = items.count { panel.status(it) == "backed_up" }
+            val backed = items.count { panel.status(it) in setOf("backed_up", "backed_up_offline") }
             counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending"
             auto.setOnCheckedChangeListener(null)
             auto.isChecked = panel.albumEnabled(item.albumKey)

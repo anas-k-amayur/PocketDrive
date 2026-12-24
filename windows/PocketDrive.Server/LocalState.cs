@@ -38,6 +38,105 @@ internal sealed class LocalState : IDisposable
         return path;
     }
 
+    public string SubdirectoryPath(params string[] segments)
+    {
+        var path = directory;
+        foreach (var segment in segments)
+        {
+            if (string.IsNullOrWhiteSpace(segment) || Path.GetFileName(segment) != segment || segment is "." or "..")
+                throw new ArgumentException("Expected a relative directory segment.", nameof(segments));
+            path = Path.Combine(path, segment);
+            RejectReparsePoint(path);
+        }
+        return path;
+    }
+
+    public bool HasFile(string name) => File.Exists(PathFor(name));
+
+    public IReadOnlyList<string> List(string pattern) => Directory.EnumerateFiles(directory, pattern).ToArray();
+
+    public static bool CopyLegacyPhase0IfNeeded(string targetDirectory, string legacyDirectory)
+    {
+        var target = Path.GetFullPath(targetDirectory);
+        var legacy = Path.GetFullPath(legacyDirectory);
+        if (target.Equals(legacy, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(legacy))
+            return false;
+        if (File.Exists(Path.Combine(target, "pocketdrive.db")) ||
+            File.Exists(Path.Combine(target, "migrated-from-phase0.json")))
+            return false;
+
+        var markers = new[] { "server.json", "devices.json", "backup-destinations.json" };
+        var hasLegacyState = markers.Any(name => File.Exists(Path.Combine(legacy, name))) ||
+            Directory.EnumerateFiles(legacy, "*.media.json").Any();
+        if (!hasLegacyState)
+            return false;
+
+        var drive = new DriveInfo(Path.GetPathRoot(target)!);
+        if (drive.DriveType != DriveType.Fixed)
+            throw new IOException("Use a private directory on a fixed local Windows drive for PocketDrive data.");
+
+        for (var node = new DirectoryInfo(target); node is not null; node = node.Parent)
+            if (node.Exists)
+                RejectReparsePoint(node.FullName);
+
+        Directory.CreateDirectory(target);
+        var patterns = new[] { "server.json", "identity.dpapi", "devices.json", "backup-destinations.json",
+            "*.media.json", "*.media-transfer.json", "*.transfer.json", "*.part", "*.bin" };
+        var copied = new List<string>();
+        foreach (var pattern in patterns)
+        {
+            foreach (var source in Directory.EnumerateFiles(legacy, pattern))
+            {
+                RejectReparsePoint(source);
+                var name = Path.GetFileName(source);
+                var destination = Path.Combine(target, name);
+                if (File.Exists(destination))
+                    continue;
+                var temp = Path.Combine(target, Guid.NewGuid().ToString("N") + ".tmp");
+                try
+                {
+                    using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        input.CopyTo(output);
+                        output.Flush(flushToDisk: true);
+                    }
+                    File.Move(temp, destination, overwrite: false);
+                    copied.Add(name);
+                }
+                finally
+                {
+                    if (File.Exists(temp))
+                        File.Delete(temp);
+                }
+            }
+        }
+
+        var receipt = new Phase0CopyReceipt(legacy, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), copied.Count);
+        var receiptTemp = Path.Combine(target, Guid.NewGuid().ToString("N") + ".tmp");
+        var receiptPath = Path.Combine(target, "migrated-from-phase0.json");
+        try
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(receipt);
+            using (var output = new FileStream(receiptTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(bytes);
+                output.Flush(flushToDisk: true);
+            }
+            File.Move(receiptTemp, receiptPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(receiptTemp))
+                File.Delete(receiptTemp);
+        }
+        return true;
+    }
+
+    internal static void CheckReparsePoint(string path) => RejectReparsePoint(path);
+
+    private sealed record Phase0CopyReceipt(string SourceDirectory, long MigratedAt, int CopiedFiles);
+
     public T? Read<T>(string name) where T : class
     {
         var path = PathFor(name);
@@ -69,8 +168,6 @@ internal sealed class LocalState : IDisposable
             File.Delete(temporaryPath);
         }
     }
-
-    public IEnumerable<string> List(string pattern) => Directory.EnumerateFiles(directory, pattern);
 
     public X509Certificate2 LoadCertificate()
     {

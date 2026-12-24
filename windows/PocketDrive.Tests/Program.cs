@@ -170,6 +170,8 @@ try
         Check(server.RevokeAllDevices() == 2, "Expected two revoked devices.");
         await Expect(client.GetAsync(PathFor(id)), HttpStatusCode.Unauthorized);
     }
+    await MultiLocationRegression.RunAll();
+    await CopyJobRegression.RunAll();
     Console.WriteLine("PASS: localhost HTTPS identity, pairing, authorization, echo, restart recovery, upload, Range download, SHA-256, cancellation and revocation.");
 }
 finally

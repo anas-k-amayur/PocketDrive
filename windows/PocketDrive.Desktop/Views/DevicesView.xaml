@@ -1,0 +1,48 @@
+<UserControl x:Class="PocketDrive.Desktop.Views.DevicesView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.05*" />
+                <ColumnDefinition Width="16" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Pair a phone" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Optionally link the next paired device to an existing folder (e.g., when re-pairing a reset phone) so prior backups stay attached and deduplicated."
+                               Style="{StaticResource SubtleText}" Margin="0,0,0,10" />
+                    <TextBlock Text="Target folder for next QR code" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,4" />
+                    <ComboBox x:Name="PairingTargetBox" />
+                    <Grid Margin="0,12,0,10" Height="270">
+                        <Image x:Name="PairingQr" Width="270" Height="270" Stretch="Uniform"
+                               RenderOptions.BitmapScalingMode="NearestNeighbor"
+                               AutomationProperties.Name="PocketDrive Android pairing QR code" />
+                        <TextBlock x:Name="PairingPlaceholder" Text="Waiting for the backup server"
+                                   TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   Style="{StaticResource SubtleText}" />
+                    </Grid>
+                    <TextBlock x:Name="PairingStatus" Style="{StaticResource SubtleText}" AutomationProperties.LiveSetting="Polite" />
+                    <Button x:Name="PairButton" Content="Generate new QR code" Click="NewQr_Click" IsEnabled="False"
+                            Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,8,0,0" />
+                </StackPanel>
+            </Border>
+
+            <Border Grid.Column="2" Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <CheckBox x:Name="ShowRevokedCheck" Content="Show revoked" DockPanel.Dock="Right"
+                                  VerticalAlignment="Center" Click="ShowRevoked_Click" />
+                        <TextBlock Text="Paired Devices" Style="{StaticResource SectionTitle}" Margin="0" />
+                    </DockPanel>
+                    <TextBlock x:Name="DeviceEmpty" Text="No paired devices" Style="{StaticResource SubtleText}" Margin="0,0,0,8" />
+                    <ItemsControl x:Name="DevicesPanel" />
+                    <Button x:Name="RevokeAllButton" Content="Revoke all active devices" Click="RevokeAll_Click"
+                            IsEnabled="False" HorizontalAlignment="Left" Margin="0,8,0,0" />
+                </StackPanel>
+            </Border>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

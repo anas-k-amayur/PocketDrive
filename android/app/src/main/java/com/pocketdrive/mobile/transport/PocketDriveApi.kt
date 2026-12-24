@@ -61,6 +61,7 @@ data class TransferStatus(
     val chunkSize: Int,
     val receivedBytes: Long,
     val state: String,
+    val destinationId: String? = null,
 ) {
     companion object {
         fun from(json: JSONObject): TransferStatus {
@@ -70,13 +71,16 @@ data class TransferStatus(
             val chunk = json.getInt("chunkSize")
             val received = json.getLong("receivedBytes")
             val state = json.getString("state")
+            val destination = if (json.has("destinationId") && !json.isNull("destinationId")) {
+                json.optString("destinationId").takeIf { it.isNotBlank() }
+            } else null
             if (size < 0 || chunk !in 1..(16 * 1024 * 1024) ||
                 received !in 0L..size || (received != size && received % chunk != 0L) ||
                 state !in setOf("uploading", "complete", "canceled") ||
                 (state == "complete" && received != size)) {
                 throw IOException("Windows returned invalid transfer state.")
             }
-            return TransferStatus(id, size, digest, chunk, received, state)
+            return TransferStatus(id, size, digest, chunk, received, state, destination)
         }
     }
 }
@@ -85,7 +89,7 @@ class ApiFailure(val status: Int) : IOException(
     when (status) {
         401, 403 -> "Windows refused access. Check pairing or generate a new code."
         404 -> "Windows could not find this transfer."
-        409 -> "The transfer state changed. Check the transfer and try again."
+        409 -> "The backup destination or transfer state changed. Reconnect and try again."
         422 -> "Windows could not verify the uploaded file SHA-256."
         429 -> "Too many requests. Wait briefly before trying again."
         503 -> "The backup destination is unavailable."
@@ -137,6 +141,15 @@ class PocketDriveApi(
     fun serverInfo(): JSONObject = json(request("server/info", authenticated = false))
 
     fun storage(): JSONObject = json(request("storage"))
+
+    fun locations(offset: Int = 0, limit: Int = 30): JSONObject =
+        json(request("storage/locations?offset=$offset&limit=$limit"))
+
+    fun folders(offset: Int = 0, limit: Int = 30): JSONObject =
+        json(request("folders?offset=$offset&limit=$limit"))
+
+    fun mediaLocations(id: String): JSONObject =
+        json(request("media/${validateTransferId(id)}/locations"))
 
     fun manifest(after: Long, reconcile: Boolean): JSONObject =
         json(request("backup/manifest?after=$after&limit=30&reconcile=$reconcile"), reconcile)

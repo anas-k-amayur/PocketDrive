@@ -23,12 +23,18 @@ public partial class App : Application
     }
 }
 
-public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddress, int Port, bool StartInTray)
+public sealed record DesktopOptions(
+    string DataDirectory,
+    IPAddress ListenAddress,
+    int Port,
+    bool StartInTray,
+    string? LegacyPhase0Directory)
 {
     public static DesktopOptions Parse(string[] args)
     {
-        var dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "PocketDrive", "Phase0");
+        var defaultRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PocketDrive");
+        var dataDirectory = defaultRoot;
+        string? legacyPhase0 = Path.Combine(defaultRoot, "Phase0");
         var listenAddress = IPAddress.Any;
         var port = 47821;
         var startInTray = false;
@@ -49,6 +55,7 @@ public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddres
             {
                 case "--data":
                     dataDirectory = Path.GetFullPath(value);
+                    legacyPhase0 = null; // Explicit --data isolates tests/custom instances cleanly.
                     break;
                 case "--listen":
                     if (!IPAddress.TryParse(value, out var address) ||
@@ -68,7 +75,7 @@ public sealed record DesktopOptions(string DataDirectory, IPAddress ListenAddres
                     throw new ArgumentException($"Unknown option {option}. Use --data, --listen, --port or --tray.");
             }
         }
-        return new DesktopOptions(dataDirectory, listenAddress, port, startInTray);
+        return new DesktopOptions(dataDirectory, listenAddress, port, startInTray, legacyPhase0);
     }
 
     public static bool TryGetPort(string value, out int port) =>

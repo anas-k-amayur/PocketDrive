@@ -4,9 +4,9 @@
 | --- | --- |
 | Android gallery | Queries accessible MediaStore photos and videos, renders bounded thumbnails and opens local viewers without waiting for the server. |
 | Android connection | Reads QR codes, verifies the Windows certificate and server identity, keeps bearer credentials encrypted by Android Keystore and retries saved addresses. |
-| Android backup | Maintains SQLite metadata by server and destination, reconciles manifests, resumes upload queues and schedules optional WorkManager runs. |
-| Windows desktop | Starts the server, displays the QR and network status, selects the backup destination and manages the tray and power state. |
-| Windows server | Authenticates paired devices, commits durable upload offsets, verifies completed content and exposes device-scoped media and manifests. |
-| Windows storage | Resolves the selected Windows volume and folder, stores ordinary media files and tracks revisions in durable records on the PC. |
+| Android backup | Maintains SQLite v2 metadata (`servers`, `storage_locations`, `authorized_folders`, `remote_replicas`) and cached remote thumbnails, distinguishes offline-backed vs missing media, reconciles manifests, resumes upload queues and schedules optional WorkManager runs. |
+| Windows desktop | Provides a navigation shell with Overview/QR, offline-capable Gallery View, Media Viewer, User Profiles & Device Folders, Storage Locations (with cross-location copy jobs), Devices & Pairing, tray, `WM_DEVICECHANGE` watcher and power state. |
+| Windows server | Authenticates paired devices with per-device soft-revoke, assigns devices to independent user folders, commits durable upload offsets, runs resumable SHA-256-verified cross-location copy jobs and exposes paginated multi-location APIs. |
+| Windows storage | Stores metadata, history and bounded thumbnail cache in `%LocalAppData%\PocketDrive\pocketdrive.db` (non-destructively migrated from `Phase0`), identifies drives by volume GUID + `destination.json` marker and keeps full media only on explicitly selected storage locations. |
 
 The network association is configured in the operating system. The Windows listener accepts local IPv4, including reachable private hotspot connections. Gallery queries and thumbnails run independently of the connection and backup work.

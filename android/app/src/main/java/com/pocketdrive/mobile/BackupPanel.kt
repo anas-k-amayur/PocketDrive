@@ -19,13 +19,17 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import com.google.zxing.integration.android.IntentIntegrator
+import com.pocketdrive.mobile.backup.AuthorizedFolder
 import com.pocketdrive.mobile.backup.AutomaticBackup
 import com.pocketdrive.mobile.backup.BackupEngine
 import com.pocketdrive.mobile.backup.BackupPreferences
 import com.pocketdrive.mobile.backup.BackupRecord
+import com.pocketdrive.mobile.backup.BackupStatusRollup
 import com.pocketdrive.mobile.backup.BackupStore
 import com.pocketdrive.mobile.backup.Destination
 import com.pocketdrive.mobile.backup.RemoteLibrary
+import com.pocketdrive.mobile.backup.RemoteThumbnailCache
+import com.pocketdrive.mobile.backup.StorageLocation
 import com.pocketdrive.mobile.backup.signature
 import com.pocketdrive.mobile.connection.ConnectedServer
 import com.pocketdrive.mobile.connection.PairingQr
@@ -60,6 +64,9 @@ class BackupPanel(private val activity: Activity) {
     private var details: LinearLayout? = null
     private var media = emptyList<LocalMedia>()
     private var records = mutableMapOf<String, BackupRecord>()
+    private var knownLocations = emptyList<StorageLocation>()
+    private var knownFolders = emptyList<AuthorizedFolder>()
+    private var cachedReplicasByHash = emptyMap<String, List<com.pocketdrive.mobile.backup.RemoteReplica>>()
     private var lastProgressRefresh = 0L
     @Volatile private var session: ConnectedServer? = null
     @Volatile private var active = false
@@ -69,7 +76,8 @@ class BackupPanel(private val activity: Activity) {
     private var progress: BackupEngine.Progress? = null
     private var permissionAction: (() -> Unit)? = null
     private var deleteCandidates = emptyList<LocalMedia>()
-    private val library = RemoteLibrary(activity) { action -> submit(action = action) }
+    private val thumbCache = RemoteThumbnailCache(activity)
+    private val library = RemoteLibrary(activity, thumbCache) { action -> submit(action = action) }
     private val tick = object : Runnable {
         override fun run() {
             if (active) refresh()
@@ -90,10 +98,18 @@ class BackupPanel(private val activity: Activity) {
         submit {
             val local = engine.catalog.scan()
             store.index(local)
+            seedLegacyLocationIfNeeded()
+            val serverId = preferences.server
             val cached = cachedDestination()?.let(store::records).orEmpty()
+            val locs = if (serverId.isNotBlank()) store.locations(serverId) else emptyList()
+            val flds = if (serverId.isNotBlank()) store.folders(serverId) else emptyList()
+            val reps = if (serverId.isNotBlank()) store.allReplicas(serverId).groupBy { it.sha256 } else emptyMap()
             ui {
                 media = local
                 records = cached.toMutableMap()
+                knownLocations = locs
+                knownFolders = flds
+                cachedReplicasByHash = reps
                 redraw()
                 onChanged?.invoke()
                 refresh()
@@ -140,11 +156,28 @@ class BackupPanel(private val activity: Activity) {
 
     fun backupDetails(mediaKey: String): String {
         val record = records[mediaKey]
-        val destination = preferences.storage?.optString("name").orEmpty()
-        return listOfNotNull(destination.takeIf(String::isNotBlank)?.let { "Destination  $it" },
+        val locMap = knownLocations.associateBy { it.id }
+        val connected = session != null
+        val replicaLines = record?.hash?.let { cachedReplicasByHash[it] }
+            ?.filter { it.state == "verified" }
+            ?.map { rep ->
+                val loc = locMap[rep.locationId]
+                val statusText = when {
+                    loc == null -> "Offline"
+                    connected && loc.available -> "Available"
+                    else -> "${loc.healthLabel()} (Offline)"
+                }
+                "Location  ${loc?.friendlyMount() ?: rep.locationId.take(8)} · $statusText"
+            }.orEmpty()
+        val fallbackDest = if (replicaLines.isEmpty()) {
+            preferences.storage?.optString("name")?.takeIf { it.isNotBlank() }?.let { "Destination  $it" }
+        } else null
+        return (replicaLines + listOfNotNull(
+            fallbackDest,
             record?.backedAt?.takeIf { it > 0 }?.let { "Last backup  ${date(it)}" },
             record?.verifiedAt?.takeIf { it > 0 }?.let { "Last verified  ${date(it)}" },
-            record?.error?.let { "Backup error  $it" }).joinToString("\n")
+            record?.error?.let { "Backup error  $it" },
+        )).joinToString("\n")
     }
 
     fun albumEnabled(album: String) = preferences.albumEnabled(album)
@@ -294,7 +327,7 @@ class BackupPanel(private val activity: Activity) {
                 }
             }
         } catch (error: java.io.IOException) {
-            session = if (error is ApiFailure && error.status in setOf(503, 507)) {
+            session = if (error is ApiFailure && error.status in setOf(409, 503, 507)) {
                 val storage = runCatching { current.open().use { it.storage() } }.getOrNull()
                 storage?.let { current.copy(storage = it) }
             } else null
@@ -305,11 +338,28 @@ class BackupPanel(private val activity: Activity) {
 
     private fun publish(target: Destination?, local: List<LocalMedia>) {
         val updated = target?.let(store::records).orEmpty()
+        val serverId = target?.server ?: preferences.server
+        val locs = if (serverId.isNotBlank()) store.locations(serverId) else emptyList()
+        val flds = if (serverId.isNotBlank()) store.folders(serverId) else emptyList()
+        val reps = if (serverId.isNotBlank()) store.allReplicas(serverId).groupBy { it.sha256 } else emptyMap()
         ui {
             media = local
             records = updated.toMutableMap()
+            knownLocations = locs
+            knownFolders = flds
+            cachedReplicasByHash = reps
             redraw()
             onChanged?.invoke()
+        }
+    }
+
+    private fun seedLegacyLocationIfNeeded() {
+        val serverId = preferences.server.takeIf { it.isNotBlank() } ?: return
+        val storageJson = preferences.storage ?: return
+        val locId = storageJson.optString("id").takeIf { it.isNotBlank() } ?: return
+        val existing = store.locations(serverId).firstOrNull { it.id == locId }
+        if (existing == null || existing.name.startsWith("Previous destination (")) {
+            store.upsertSingleLocation(StorageLocation.fromStorageJson(serverId, storageJson, selected = true))
         }
     }
 
@@ -332,14 +382,18 @@ class BackupPanel(private val activity: Activity) {
     private fun redraw() {
         val connected = session
         val storage = connected?.storage ?: preferences.storage
-        val pending = media.count { status(it) != "backed_up" }
+        val activeAvailable = connected?.storage?.optBoolean("available") == true
+        val offlineBacked = media.count { status(it) == "backed_up_offline" }
+        val pending = media.count { status(it) !in setOf("backed_up", "backed_up_offline") }
         val backup = records.values.maxOfOrNull { it.backedAt } ?: 0
+        val freeBytes = storage?.let { if (it.has("freeBytes") && !it.isNull("freeBytes")) it.optLong("freeBytes") else null }
+        val capBytes = storage?.let { if (it.has("capacityBytes") && !it.isNull("capacityBytes")) it.optLong("capacityBytes") else null }
         val summary = mutableListOf(
             if (connected == null) "System not connected" else "Connected to ${connected.trusted.name}",
             if (connected == null) "Last connection ${date(preferences.lastConnection)} · Cached backup status"
-            else if (storage?.optBoolean("available") == true) "${bytes(storage.optLong("freeBytes"))} available"
-            else "Backup destination unavailable",
-            "$pending pending · Last backup ${date(backup)}",
+            else if (activeAvailable) BackupStatusRollup.formatCapacity(freeBytes, capBytes, true, ::bytes)
+            else "Backup destination unavailable (${storage?.optString("name").orEmpty()})",
+            "$pending pending" + (if (offlineBacked > 0) " · $offlineBacked backed up offline" else "") + " · Last backup ${date(backup)}",
         )
         progress?.let { summary += "Backing up ${it.name} · ${bytes(it.bytes)} of ${bytes(it.size)}" }
         if (statusMessage.isNotBlank()) summary += statusMessage
@@ -355,14 +409,36 @@ class BackupPanel(private val activity: Activity) {
         container.removeAllViews()
         val available = session?.storage?.optBoolean("available") == true
         val storage = session?.storage ?: preferences.storage
-        val backed = media.count { status(it) == "backed_up" }
-        val pending = media.filter { status(it) != "backed_up" }
+        val backedLive = media.count { status(it) == "backed_up" }
+        val backedOffline = media.count { status(it) == "backed_up_offline" }
+        val pending = media.filter { status(it) !in setOf("backed_up", "backed_up_offline") }
+        val offlineItems = media.filter { status(it) == "backed_up_offline" }
         val failed = pending.filter { status(it) == "failed" }
         val videos = media.count { it.isVideo }
         container.addView(label("Backup", 24f))
-        container.addView(label("${media.size - videos} photos · $videos videos\n$backed backed up · ${pending.size} pending · ${failed.size} failed\n${bytes(pending.sumOf { it.size })} pending"))
+        if (knownFolders.isNotEmpty()) {
+            val f = knownFolders.first()
+            container.addView(label("Folder: ${f.profileName} / ${f.displayName}", 14f))
+        }
+        container.addView(label(
+            "${media.size - videos} photos · $videos videos\n" +
+                "$backedLive backed up (available) · $backedOffline backed up (drive offline)\n" +
+                "${pending.size} pending · ${failed.size} failed · ${bytes(pending.sumOf { it.size })} pending",
+        ))
         container.addView(label("Last backup ${date(records.values.maxOfOrNull { it.backedAt } ?: 0L)}"))
-        storage?.let { container.addView(label("${it.optString("name")}\n${bytes(it.optLong("freeBytes"))} available of ${bytes(it.optLong("capacityBytes"))}")) }
+        storage?.let {
+            val free = if (it.has("freeBytes") && !it.isNull("freeBytes")) it.optLong("freeBytes") else null
+            val cap = if (it.has("capacityBytes") && !it.isNull("capacityBytes")) it.optLong("capacityBytes") else null
+            container.addView(label("${it.optString("name")}\n${BackupStatusRollup.formatCapacity(free, cap, available, ::bytes)}"))
+        }
+        if (knownLocations.isNotEmpty()) {
+            val locLines = knownLocations.joinToString("\n") { loc ->
+                val stateLabel = if (session != null) loc.healthLabel() else "${loc.healthLabel()} (Offline)"
+                val activeTag = if (loc.isSelected) " [Active]" else ""
+                "• ${loc.friendlyMount()}$activeTag — $stateLabel"
+            }
+            container.addView(label("Known storage locations:\n$locLines", 13f))
+        }
         progress?.let {
             container.addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
@@ -377,6 +453,11 @@ class BackupPanel(private val activity: Activity) {
             container.addView(label("${bytes(it.bytesPerSecond)}/s · $eta"))
         }
         container.addView(button("Back up now", available && !busy) { backup(pending.map { it.key }) })
+        if (offlineItems.isNotEmpty()) {
+            container.addView(button("Copy ${offlineItems.size} offline-backed items to active location", available && !busy) {
+                backup(offlineItems.map { it.key })
+            })
+        }
         container.addView(button("Pause backup", available && !preferences.paused) { preferences.paused = true; redraw() })
         container.addView(button("Resume backup", available && preferences.paused && !busy) { preferences.paused = false; refresh() })
         container.addView(button("Cancel backup", available) {
@@ -400,8 +481,11 @@ class BackupPanel(private val activity: Activity) {
                 refresh()
             }
         })
-        container.addView(button("Backup library", available && !busy) { openLibrary() })
-        container.addView(button("Free up space", available && !busy && backed > 0) { freeSpace() })
+        // Backup Library remains accessible offline using locally cached SQLite metadata & thumbnails.
+        container.addView(button(if (available) "Backup library" else "Backup library (offline cache)",
+            !busy && preferences.server.isNotBlank()) { openLibrary() })
+        // Free Up Space strictly requires live verified backups on an available destination.
+        container.addView(button("Free up space", available && !busy && backedLive > 0) { freeSpace() })
     }
 
     private fun chooseAlbums() {
@@ -416,15 +500,19 @@ class BackupPanel(private val activity: Activity) {
     }
 
     private fun openLibrary() {
-        val current = session ?: return
+        val current = session
+        val serverId = current?.trusted?.id ?: preferences.server.takeIf { it.isNotBlank() } ?: return
         submit {
-            val target = engine.destination(current)
-            val known = store.records(target)
+            val activeTarget = current?.let(engine::destination) ?: cachedDestination()
+            val known = activeTarget?.let(store::records).orEmpty()
             val local = engine.catalog.scan().mapNotNullTo(hashSetOf()) { item ->
-                known[item.key]?.takeIf { it.status == "backed_up" && it.signature == item.signature() }?.remoteId
+                known[item.key]?.takeIf {
+                    it.status in setOf("backed_up", "backed_up_offline") && it.signature == item.signature()
+                }?.remoteId
             }
-            val rows = store.manifest(target).filter { it.state == "verified" }
-            ui { library.show(current, rows, local) }
+            val rows = store.allVerifiedManifest(serverId)
+            val locMap = store.locations(serverId).associateBy { it.id }
+            ui { library.show(current, rows, locMap, local) }
         }
     }
 
