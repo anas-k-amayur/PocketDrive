@@ -45,6 +45,12 @@ data class RemoteMedia(
 fun LocalMedia.signature() = "$generation:$size:$modifiedAt:$capturedAt"
 
 class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db", null, SCHEMA_VERSION) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        db.execSQL("PRAGMA busy_timeout=5000")
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE local_media (
             media_key TEXT PRIMARY KEY, uri TEXT NOT NULL, mime TEXT NOT NULL, file_name TEXT NOT NULL,
@@ -189,6 +195,41 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         "INSERT OR REPLACE INTO backup VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         arrayOf<Any?>(target.server, target.id, row.key, row.signature, row.hash, row.status, row.remoteId,
             row.backedAt, row.verifiedAt, row.operation, row.transfer, row.progress, row.error, if (row.automatic) 1 else 0))
+
+    fun hasPendingTransfers(target: Destination): Boolean {
+        val placeholders = BackupStatus.ACTIVE_UPLOAD_STATES.joinToString(",") { "?" }
+        return readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM backup WHERE server=? AND destination=? AND status IN ($placeholders)",
+            arrayOf(target.server, target.id) + BackupStatus.ACTIVE_UPLOAD_STATES.toTypedArray(),
+        ).use { it.moveToFirst() && it.getInt(0) > 0 }
+    }
+
+    fun hasAnyQueuedOrPaused(target: Destination): Boolean {
+        val placeholders = BackupStatus.PENDING_QUEUE_STATES.joinToString(",") { "?" }
+        return readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM backup WHERE server=? AND destination=? AND status IN ($placeholders)",
+            arrayOf(target.server, target.id) + BackupStatus.PENDING_QUEUE_STATES.toTypedArray(),
+        ).use { it.moveToFirst() && it.getInt(0) > 0 }
+    }
+
+    fun pendingRecords(target: Destination): List<BackupRecord> {
+        val placeholders = BackupStatus.PENDING_QUEUE_STATES.joinToString(",") { "?" }
+        return readableDatabase.rawQuery(
+            """SELECT media_key,signature,sha256,status,remote_id,backed_at,verified_at,operation,transfer,progress,error,automatic
+                FROM backup WHERE server=? AND destination=? AND status IN ($placeholders)""",
+            arrayOf(target.server, target.id) + BackupStatus.PENDING_QUEUE_STATES.toTypedArray(),
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(BackupRecord(
+                        rows.getString(0), rows.getString(1), rows.getString(2), rows.getString(3),
+                        rows.getString(4), rows.getLong(5), rows.getLong(6), rows.getString(7),
+                        rows.getString(8), rows.getLong(9), rows.getString(10), rows.getInt(11) != 0,
+                    ))
+                }
+            }
+        }
+    }
 
     fun revision(target: Destination): Long = readableDatabase.rawQuery(
         "SELECT revision FROM manifest_cursor WHERE server=? AND destination=?",

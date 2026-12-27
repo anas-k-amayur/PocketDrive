@@ -32,6 +32,32 @@ class BackupPreferences(context: Context) {
             else preferences.edit().putString("pending_folder_backup", value).apply()
         }
 
+    var pendingScopeKeys: Set<String>?
+        get() = preferences.getStringSet("pending_scope_keys", null)?.toSet()?.takeIf { it.isNotEmpty() }
+        set(value) {
+            if (value.isNullOrEmpty()) preferences.edit().remove("pending_scope_keys").apply()
+            else preferences.edit().putStringSet("pending_scope_keys", HashSet(value)).apply()
+        }
+
+    var pendingScopeLabel: String?
+        get() = preferences.getString("pending_scope_label", null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) preferences.edit().remove("pending_scope_label").apply()
+            else preferences.edit().putString("pending_scope_label", value).apply()
+        }
+
+    fun clearPendingScope() {
+        preferences.edit()
+            .remove("pending_folder_backup")
+            .remove("pending_scope_keys")
+            .remove("pending_scope_label")
+            .apply()
+    }
+
+    fun cachedDestination(): Destination? =
+        storage?.optString("id")?.takeIf { it.isNotBlank() && server.isNotBlank() }
+            ?.let { Destination(server, it) }
+
     fun connection(server: String, name: String, storage: JSONObject) {
         preferences.edit().putString("server", server).putString("server_name", name)
             .putString("storage", storage.toString()).putLong("last_connection", System.currentTimeMillis()).apply()

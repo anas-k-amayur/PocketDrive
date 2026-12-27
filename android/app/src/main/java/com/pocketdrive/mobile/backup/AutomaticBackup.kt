@@ -6,13 +6,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.BatteryManager
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import com.pocketdrive.mobile.connection.ServerConnection
 import java.util.concurrent.TimeUnit
 
 class AutomaticBackup(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
@@ -21,42 +22,50 @@ class AutomaticBackup(context: Context, parameters: WorkerParameters) : Worker(c
         if (!preferences.automatic || preferences.paused) return Result.success()
         if (applicationContext.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) !=
             PackageManager.PERMISSION_GRANTED) return Result.success()
-        if (!BackupEngine.operations.tryLock()) return Result.retry()
+        if (!chargingAllowed(applicationContext, preferences)) return Result.retry()
+
+        // Best-effort foreground promotion so automatic backups resist throttling and Doze cuts.
+        runCatching {
+            setForegroundAsync(
+                BackupNotification.foregroundInfo(
+                    applicationContext,
+                    TransferSnapshot(
+                        phase = TransferSessionPhase.UPLOADING,
+                        scopeLabel = "Automatic backup",
+                        statusText = "Checking for new media…",
+                    ),
+                ),
+            ).get()
+        }
+
         return try {
-            val session = try {
-                ServerConnection(applicationContext).connect()
-            } catch (_: java.io.IOException) {
-                return Result.success()
-            }
-            preferences.connection(session.trusted.id, session.trusted.name, session.storage)
-            if (!session.storage.getBoolean("available")) return Result.success()
-            BackupStore(applicationContext).use { store ->
-                val engine = BackupEngine(applicationContext, store)
-                val media = engine.catalog.scan()
-                engine.reconcile(session, media)
-                val destination = engine.destination(session)
-                val records = store.records(destination)
-                val candidates = media.map {
-                    BackupCandidate(it.key, it.albumKey, it.album, it.size, records[it.key]?.status ?: "not_backed_up")
+            val result = TransferCoordinator.runBackupSession(
+                context = applicationContext,
+                automatic = true,
+                requireCharging = preferences.charging,
+                maxActiveWaitMs = 45_000L,
+                externalStop = { isStopped || preferences.paused || !preferences.automatic || !chargingAllowed(applicationContext, preferences) },
+                onSnapshotUpdate = { snap ->
+                    if (snap.totalFiles > 0 || !snap.isRunning) {
+                        BackupNotification.notify(applicationContext, snap)
+                    }
+                },
+            )
+            when (result.outcome) {
+                UploadRunOutcome.COMPLETED,
+                UploadRunOutcome.PAUSED,
+                UploadRunOutcome.CANCELLED,
+                -> Result.success()
+                UploadRunOutcome.HANDOFF_TO_BACKGROUND -> {
+                    if (preferences.paused || !preferences.automatic) Result.success() else Result.retry()
                 }
-                val eligibleKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
-                engine.queue(destination, media.filter { it.key in eligibleKeys }, automatic = true)
-                engine.uploadQueue(
-                    session,
-                    media,
-                    paused = { isStopped || preferences.paused || !preferences.automatic || !chargingAllowed(applicationContext, preferences) },
-                    allowAutomatic = { preferences.albumEnabled(it.albumKey) },
-                    allowFolder = { preferences.albumEnabled(it.albumKey) },
-                    scopeFilter = { preferences.albumEnabled(it.albumKey) },
-                ) { _, _ -> }
+                UploadRunOutcome.FAILED -> {
+                    // Periodic work retries later without spinning on permanent auth/certificate failures.
+                    Result.success()
+                }
             }
-            Result.success()
-        } catch (_: java.io.IOException) {
-            Result.retry()
         } catch (_: SecurityException) {
             Result.success()
-        } finally {
-            BackupEngine.operations.unlock()
         }
     }
 
@@ -67,9 +76,14 @@ class AutomaticBackup(context: Context, parameters: WorkerParameters) : Worker(c
                 work.cancelUniqueWork("automatic-media-backup")
                 return
             }
-            val constraints = Constraints.Builder().setRequiresCharging(preferences.charging).build()
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresCharging(preferences.charging)
+                .build()
             val request = PeriodicWorkRequest.Builder(AutomaticBackup::class.java, 15, TimeUnit.MINUTES)
-                .setConstraints(constraints).build()
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .build()
             work.enqueueUniquePeriodicWork("automatic-media-backup", ExistingPeriodicWorkPolicy.UPDATE, request)
         }
 

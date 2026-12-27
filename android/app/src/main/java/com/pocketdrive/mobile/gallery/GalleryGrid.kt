@@ -57,6 +57,11 @@ internal fun backupLabel(state: String): String = when (state) {
     "not_backed_up" -> "Not backed up"
     "queued" -> "Queued"
     "backing_up" -> "Backing up"
+    "verifying" -> "Verifying"
+    "waiting_for_network" -> "Waiting for Wi-Fi"
+    "waiting_for_server" -> "Waiting for PC"
+    "retrying" -> "Retrying"
+    "paused" -> "Paused"
     "failed" -> "Failed"
     "modified" -> "Modified"
     else -> "Unknown"
@@ -239,7 +244,8 @@ internal class GalleryGrid(
             val color = when (state) {
                 "backed_up" -> Color.rgb(26, 105, 59)
                 "backed_up_offline" -> Color.rgb(161, 79, 16)
-                "backing_up" -> Color.rgb(27, 92, 160)
+                "backing_up", "verifying" -> Color.rgb(27, 92, 160)
+                "waiting_for_network", "waiting_for_server", "retrying", "paused" -> Color.rgb(161, 79, 16)
                 "failed", "missing_on_destination" -> Color.rgb(163, 34, 39)
                 "modified" -> Color.rgb(161, 79, 16)
                 else -> Color.rgb(66, 74, 81)
@@ -250,7 +256,10 @@ internal class GalleryGrid(
                 "missing_on_destination" -> "⚠"
                 "not_backed_up" -> "↑"
                 "queued" -> "…"
-                "backing_up" -> "↻"
+                "backing_up", "retrying" -> "↻"
+                "verifying" -> "◎"
+                "waiting_for_network", "waiting_for_server" -> "⋯"
+                "paused" -> "⏸"
                 "failed" -> "!"
                 "modified" -> "Δ"
                 else -> "?"

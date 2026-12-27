@@ -104,7 +104,7 @@ class BackupEngine(
                 activeDestinationMarkedMissing = activeMarkedMissing,
             )
 
-            if (previous?.signature == signature && previous.status in setOf("queued", "backing_up", "failed") &&
+            if (previous?.signature == signature && previous.status in BackupStatus.PRESERVED_DURING_RECONCILE &&
                 resolvedStatus != "backed_up") {
                 continue
             }
@@ -222,8 +222,8 @@ class BackupEngine(
             if (existing?.status == "backed_up") continue
             // Automatic backup never re-uploads items already backed up on a disconnected location.
             if (automatic && existing?.status == "backed_up_offline") continue
-            val manualQueue = existing?.status in setOf("queued", "backing_up") && existing?.automatic == false
-            val row = (existing ?: pending(item, "queued")).copy(status = "queued", error = null,
+            val manualQueue = existing?.status in BackupStatus.PENDING_QUEUE_STATES && existing?.automatic == false
+            val row = (existing ?: pending(item, BackupStatus.QUEUED)).copy(status = BackupStatus.QUEUED, error = null,
                 automatic = automatic && !manualQueue)
             if (row != existing) store.save(target, row)
         }
@@ -239,120 +239,103 @@ class BackupEngine(
         update: (Progress?, BackupRecord) -> Unit,
     ) {
         val target = destination(session)
-        val records = store.records(target)
-        val pending = media.filter { records[it.key]?.status in setOf("queued", "backing_up") && scopeFilter(it) }
-        session.open().use { api ->
-            for (item in pending) {
-                if (paused()) return
-                if (!allowFolder(item)) continue
-                var row = checkNotNull(records[item.key])
-                if (row.automatic && !allowAutomatic(item)) continue
-                if (row.signature != item.signature()) {
-                    row = pending(item, "queued").copy(automatic = row.automatic)
-                    store.save(target, row)
-                }
-                val isAutomatic = row.automatic
-                val interrupted = { paused() || !allowFolder(item) || (isAutomatic && !allowAutomatic(item)) }
-                try {
-                    val hash = row.hash ?: digest(item, interrupted)
-                    val operation = row.operation ?: UUID.randomUUID().toString()
-                    row = row.copy(hash = hash, status = "backing_up", operation = operation, error = null)
-                    store.save(target, row)
-                    val meta = JSONObject().put("key", item.key).put("name", item.name)
-                        .put("relativePath", item.relativePath).put("album", item.album).put("mimeType", item.mime)
-                        .put("capturedAt", item.capturedAt).put("modifiedAt", item.modifiedAt)
-                        .put("destinationId", target.id).put("operationId", operation)
-                    val status = api.create(item.size, hash, meta)
-                    row = row.copy(transfer = status.id, progress = status.receivedBytes)
-                    store.save(target, row)
-                    if (status.size != item.size || status.sha256 != hash ||
-                        status.state !in setOf("uploading", "complete")) throw IOException("Unexpected Windows transfer state.")
-                    if (status.state != "complete") {
-                        val start = System.nanoTime()
-                        update(Progress(item.name, row.progress, item.size, 0), row)
-                        val buffer = ByteArray(status.chunkSize)
-                        open(item).use { source ->
-                            skip(source, status.receivedBytes, buffer, interrupted)
-                            while (row.progress < item.size) {
-                                if (interrupted()) throw Paused()
-                                val count = minOf(buffer.size.toLong(), item.size - row.progress).toInt()
-                                read(source, buffer, count)
-                                val response = api.upload(status.id, row.progress / status.chunkSize, buffer, count)
-                                val offset = row.progress + count
-                                if (response.receivedBytes != offset || response.id != status.id ||
-                                    response.sha256 != hash) throw IOException("Windows returned an invalid upload offset.")
-                                row = row.copy(progress = offset)
-                                store.save(target, row)
-                                val elapsed = maxOf(0.001, (System.nanoTime() - start) / 1_000_000_000.0)
-                                update(Progress(item.name, offset, item.size,
-                                    ((offset - status.receivedBytes) / elapsed).toLong()), row)
-                            }
-                            if (source.read() != -1) throw IOException("This file changed during backup.")
-                        }
-                        if (interrupted()) throw Paused()
-                    }
-                    val complete = if (status.state == "complete") status else api.complete(status.id)
-                    if (complete.id != status.id || complete.sha256 != hash || complete.size != item.size ||
-                        complete.state != "complete") throw IOException("Windows could not confirm the completed backup.")
-                    val now = System.currentTimeMillis()
-                    row = row.copy(status = "backed_up", remoteId = complete.id,
-                        backedAt = now, verifiedAt = now, transfer = null, operation = null, progress = item.size)
-                    store.save(target, row)
-                    store.saveReplica(RemoteReplica(
-                        serverId = target.server,
-                        locationId = target.id,
-                        replicaId = complete.id,
-                        assetId = complete.id,
-                        folderId = "",
-                        sha256 = hash,
+        val localByKey = media.associateBy { it.key }
+        val uploadItems = media.map { it.toUploadItem() }
+        val control = TransferControl()
+        var lastError: Throwable? = null
+        val bridgeSession = object : TransferServerSession {
+            override val serverId: String get() = session.trusted.id
+            override val destinationId: String get() = target.id
+            override val destinationName: String get() = session.storage.optString("name", "Windows backup drive")
+            override val destinationAvailable: Boolean get() = session.storage.optBoolean("available", false)
+            override fun openClient(): TransferClient = session.open()
+        }
+        val bridgeStore = object : UploadRecordStore {
+            override fun records(): Map<String, BackupRecord> = store.records(target)
+            override fun record(key: String): BackupRecord? = store.records(target)[key]
+            override fun save(row: BackupRecord) { store.save(target, row) }
+            override fun cachedHash(item: UploadItem): String? = localByKey[item.key]?.let(store::hash)
+            override fun saveHash(item: UploadItem, hash: String) { localByKey[item.key]?.let { store.saveHash(it, hash) } }
+            override fun clearHash(item: UploadItem) { localByKey[item.key]?.let { store.clearHash(it) } }
+            override fun onUploadVerified(
+                session: TransferServerSession,
+                item: UploadItem,
+                status: com.pocketdrive.mobile.transport.TransferStatus,
+                hash: String,
+                nowMs: Long,
+            ) {
+                store.saveReplica(RemoteReplica(
+                    serverId = target.server,
+                    locationId = target.id,
+                    replicaId = status.id,
+                    assetId = status.id,
+                    folderId = "",
+                    sha256 = hash,
+                    size = item.size,
+                    state = "verified",
+                    backedUpAt = nowMs,
+                    verifiedAt = nowMs,
+                ))
+                store.saveManifestEntry(
+                    target.server,
+                    RemoteMedia(
+                        id = status.id,
+                        key = item.key,
+                        name = item.name,
+                        path = item.relativePath,
+                        album = item.album,
+                        mime = item.mime,
+                        captured = item.capturedAt,
+                        modified = item.modifiedAt,
                         size = item.size,
+                        hash = hash,
+                        backedUp = nowMs,
+                        verified = nowMs,
                         state = "verified",
-                        backedUpAt = now,
-                        verifiedAt = now,
-                    ))
-                    store.saveManifestEntry(
-                        target.server,
-                        RemoteMedia(
-                            id = complete.id,
-                            key = item.key,
-                            name = item.name,
-                            path = item.relativePath,
-                            album = item.album,
-                            mime = item.mime,
-                            captured = item.capturedAt,
-                            modified = item.modifiedAt,
-                            size = item.size,
-                            hash = hash,
-                            backedUp = now,
-                            verified = now,
-                            state = "verified",
-                            locationId = target.id,
-                            assetId = complete.id,
-                            locationName = session.storage.optString("name", ""),
-                        ),
-                    )
-                    // Pre-warm offline thumbnail cache while the Android original is guaranteed available.
-                    cacheLocalThumbnail(item, hash)
-                } catch (_: Paused) {
-                    row = row.copy(status = "queued")
-                    store.save(target, row)
-                    return
-                } catch (error: Exception) {
-                    if (error is ApiFailure && error.status == 422) {
-                        runCatching { row.transfer?.let { api.cancel(it) } }
-                        store.clearHash(item)
-                        row = row.copy(hash = null, operation = null, transfer = null, progress = 0)
-                    }
-                    val retryable = error is java.net.SocketException || error is java.net.SocketTimeoutException ||
-                        error is ApiFailure && error.status in setOf(409, 503, 507)
-                    row = row.copy(status = if (retryable) "queued" else "failed",
-                        error = error.message?.take(160) ?: "Backup failed.")
-                    store.save(target, row)
-                    if (retryable) throw error
-                } finally {
+                        locationId = target.id,
+                        assetId = status.id,
+                        locationName = bridgeSession.destinationName,
+                    ),
+                )
+                localByKey[item.key]?.let { cacheLocalThumbnail(it, hash) }
+            }
+        }
+        var lastRow: BackupRecord? = null
+        val coordinator = ResumableUploadCoordinator(maxActiveWaitMs = 0L)
+        val result = coordinator.run(
+            initialSession = bridgeSession,
+            connect = { throw IOException("Reconnect is handled by caller.") },
+            recordStoreFor = { bridgeStore },
+            listMedia = { uploadItems },
+            openStream = { item ->
+                val mediaItem = localByKey[item.key] ?: throw IOException("This media is unavailable.")
+                openOriginalStream(mediaItem)
+            },
+            validateItemStillMatches = { item ->
+                catalog.find(item.key)?.let { it.toUploadItem().signature == item.signature } == true
+            },
+            allowAutomatic = { item -> localByKey[item.key]?.let(allowAutomatic) == true },
+            allowFolder = { item -> localByKey[item.key]?.let(allowFolder) == true },
+            scopeFilter = { item -> localByKey[item.key]?.let(scopeFilter) == true },
+            control = control,
+            externalStop = paused,
+            onSnapshot = { snap ->
+                val row = lastRow ?: return@run
+                val prog = if (snap.isRunning && snap.currentFileName != null) {
+                    Progress(snap.currentFileName, snap.currentBytes, snap.currentFileSize, snap.bytesPerSecond)
+                } else null
+                update(prog, row)
+            },
+            onRecordUpdated = { row ->
+                lastRow = row
+                if (row.status !in BackupStatus.IN_FLIGHT_DISPLAY_STATES) {
                     update(null, row)
                 }
-            }
+            },
+        )
+        if (result.outcome == UploadRunOutcome.HANDOFF_TO_BACKGROUND && !paused()) {
+            lastError = IOException(result.errorMessage ?: "Transfer interrupted.")
+            throw lastError
         }
     }
 
@@ -399,7 +382,7 @@ class BackupEngine(
     fun cancel(session: ConnectedServer) {
         val target = destination(session)
         session.open().use { api ->
-            for (row in store.records(target).values.filter { it.status in setOf("queued", "backing_up", "failed") }) {
+            for (row in store.records(target).values.filter { it.status in BackupStatus.PRESERVED_DURING_RECONCILE }) {
                 if (row.transfer != null) {
                     try {
                         api.cancel(row.transfer)
@@ -407,9 +390,16 @@ class BackupEngine(
                         if (error.status !in setOf(404, 409)) throw error
                     }
                 }
-                store.save(target, row.copy(status = "not_backed_up", operation = null, transfer = null,
+                store.save(target, row.copy(status = BackupStatus.NOT_BACKED_UP, operation = null, transfer = null,
                     progress = 0, error = null))
             }
+        }
+    }
+
+    fun cancelLocalOnly(target: Destination) {
+        for (row in store.records(target).values.filter { it.status in BackupStatus.PRESERVED_DURING_RECONCILE }) {
+            store.save(target, row.copy(status = BackupStatus.NOT_BACKED_UP, operation = null, transfer = null,
+                progress = 0, error = null))
         }
     }
 
@@ -432,6 +422,8 @@ class BackupEngine(
         }
         return digest.digest().hexDigest().also { store.saveHash(item, it) }
     }
+
+    fun openOriginalStream(item: LocalMedia): InputStream = open(item)
 
     private fun open(item: LocalMedia): InputStream {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED) {

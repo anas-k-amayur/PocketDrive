@@ -89,9 +89,11 @@ class ApiFailure(val status: Int) : IOException(
     when (status) {
         401, 403 -> "Windows refused access. Check pairing or generate a new code."
         404 -> "Windows could not find this transfer."
+        408 -> "The Windows server timed out while waiting for the upload."
         409 -> "The backup destination or transfer state changed. Reconnect and try again."
         422 -> "Windows could not verify the uploaded file SHA-256."
         429 -> "Too many requests. Wait briefly before trying again."
+        502, 504 -> "The Windows server is temporarily unreachable."
         503 -> "The backup destination is unavailable."
         507 -> "The backup destination is low on space."
         else -> "Windows returned HTTP $status."
@@ -103,7 +105,8 @@ class PocketDriveApi(
     fingerprint: String,
     network: Network?,
     private val token: String?,
-) : Closeable {
+    connectTimeoutSeconds: Long = 8,
+) : Closeable, com.pocketdrive.mobile.backup.TransferClient {
     private val trust = PinnedServerTrust(fingerprint)
     private val client = OkHttpClient.Builder().apply {
         val tls = SSLContext.getInstance("TLS")
@@ -124,9 +127,10 @@ class PocketDriveApi(
         followSslRedirects(false)
         retryOnConnectionFailure(false)
         proxy(Proxy.NO_PROXY)
-        connectTimeout(3, TimeUnit.SECONDS)
-        readTimeout(30, TimeUnit.SECONDS)
-        writeTimeout(30, TimeUnit.SECONDS)
+        connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+        readTimeout(60, TimeUnit.SECONDS)
+        writeTimeout(60, TimeUnit.SECONDS)
+        callTimeout(120, TimeUnit.SECONDS)
         if (network != null) {
             socketFactory(network.socketFactory)
             dns(object : Dns {
@@ -134,7 +138,11 @@ class PocketDriveApi(
             })
         }
     }.build()
-    private val integrityClient = client.newBuilder().readTimeout(15, TimeUnit.MINUTES).build()
+    private val integrityClient = client.newBuilder()
+        .readTimeout(15, TimeUnit.MINUTES)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .build()
 
     fun health(): String = json(request("server/health", authenticated = false)).getString("status")
 
@@ -193,19 +201,19 @@ class PocketDriveApi(
     fun create(size: Long, sha256: String): TransferStatus = status(request("transfers")
         .post(JSONObject().put("size", size).put("sha256", sha256).body()))
 
-    fun create(size: Long, sha256: String, media: JSONObject): TransferStatus = status(request("transfers")
+    override fun create(size: Long, sha256: String, media: JSONObject): TransferStatus = status(request("transfers")
         .post(JSONObject().put("size", size).put("sha256", sha256).put("media", media).body()))
 
-    fun inspect(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}"))
+    override fun inspect(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}"))
 
-    fun upload(id: String, index: Long, bytes: ByteArray, count: Int): TransferStatus =
+    override fun upload(id: String, index: Long, bytes: ByteArray, count: Int): TransferStatus =
         status(request("transfers/${validateTransferId(id)}/chunks/$index")
             .put(bytes.toRequestBody(byteMediaType, 0, count)))
 
-    fun complete(id: String): TransferStatus = TransferStatus.from(json(
+    override fun complete(id: String): TransferStatus = TransferStatus.from(json(
         request("transfers/${validateTransferId(id)}/complete").post(ByteArray(0).toRequestBody()), true))
 
-    fun cancel(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}/cancel")
+    override fun cancel(id: String): TransferStatus = status(request("transfers/${validateTransferId(id)}/cancel")
         .post(ByteArray(0).toRequestBody()))
 
     fun media(id: String, stream: Boolean = false, range: String? = null): Response {
@@ -244,7 +252,9 @@ class PocketDriveApi(
             val body = response.body ?: throw IOException("Windows returned an empty response.")
             val source = body.source()
             if (source.request(131_073)) throw IOException("Windows returned an oversized response.")
-            JSONObject(source.readUtf8())
+            val text = source.readUtf8()
+            if (text.isBlank()) throw java.io.EOFException("Unexpected end of stream: empty response from Windows.")
+            JSONObject(text)
         }
 
     private fun execute(request: Request.Builder, transport: OkHttpClient = client): Response {

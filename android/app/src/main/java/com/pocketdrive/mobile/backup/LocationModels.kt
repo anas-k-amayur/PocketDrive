@@ -132,7 +132,7 @@ object BackupStatusRollup {
             return if (hasAvailableCopy || hasOfflineCopy || hasRemoteId) "modified" else "not_backed_up"
         }
         if (hasAvailableCopy) return "backed_up"
-        if (previousStatus in setOf("queued", "backing_up", "failed")) return previousStatus!!
+        if (previousStatus in BackupStatus.PRESERVED_DURING_RECONCILE) return previousStatus!!
         if (hasOfflineCopy) return "backed_up_offline"
         if (activeDestinationAvailable && activeDestinationMarkedMissing) return "missing_on_destination"
         if (previousStatus == "missing_on_destination" && !activeDestinationAvailable) return "missing_on_destination"

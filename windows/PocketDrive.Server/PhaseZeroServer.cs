@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 using HttpProtocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols;
+using MinDataRate = Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate;
 
 namespace PocketDrive.Server;
 
@@ -228,7 +229,9 @@ public sealed class PhaseZeroServer : IAsyncDisposable
                 options.AddServerHeader = false;
                 options.Limits.MaxConcurrentConnections = 32;
                 options.Limits.MaxRequestBodySize = Transfers.ChunkSize;
-                options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+                options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(30);
+                // Allow brief pauses when mobile Wi-Fi radios wake from power-save during a 4 MiB chunk upload.
+                options.Limits.MinRequestBodyDataRate = new MinDataRate(bytesPerSecond: 100, gracePeriod: TimeSpan.FromSeconds(20));
                 options.Listen(listenAddress, port, endpoint =>
                 {
                     endpoint.Protocols = HttpProtocols.Http1;

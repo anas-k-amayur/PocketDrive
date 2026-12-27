@@ -47,7 +47,7 @@ object BackupSelectionPolicy {
     ): List<String> = candidates
         .filter {
             isFolderIncluded(it.albumKey) &&
-                it.status !in setOf("backed_up", "backed_up_offline", "failed")
+                it.status !in setOf("backed_up", "backed_up_offline", "failed", BackupStatus.PAUSED)
         }
         .map { it.key }
 

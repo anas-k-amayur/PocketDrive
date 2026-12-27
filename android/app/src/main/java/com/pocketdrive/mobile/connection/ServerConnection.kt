@@ -27,6 +27,34 @@ class ServerConnection(context: Context) {
 
     fun last() = trusted.last()
 
+    /**
+     * Checks whether a local Wi-Fi, Ethernet, or hotspot private IPv4 interface is currently active.
+     * Deliberately does not require NET_CAPABILITY_INTERNET so router-free hotspots are treated as available.
+     */
+    fun isLocalNetworkAvailable(): Boolean {
+        val hasLocalTransport = connectivity.allNetworks.any { network ->
+            val capabilities = connectivity.getNetworkCapabilities(network)
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        }
+        if (hasLocalTransport) return true
+        return runCatching {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        return@runCatching true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     fun connect(qr: PairingQr? = null): ConnectedServer {
         val saved = if (qr == null) trusted.last() else trusted.load(qr.fingerprint)
         val fingerprint = qr?.fingerprint ?: saved?.fingerprint
@@ -70,7 +98,7 @@ class ServerConnection(context: Context) {
                 capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
         }
         val candidates = endpoints.flatMap { address ->
-            (listOf<Network?>(null) + networks.take(2)).map { address to it }
+            (listOf<Network?>(null) + networks.take(4)).map { address to it }
         }.distinct()
         val pool = Executors.newFixedThreadPool(minOf(8, candidates.size))
         val probes = ExecutorCompletionService<Route>(pool)
@@ -78,7 +106,7 @@ class ServerConnection(context: Context) {
         try {
             candidates.forEach { (address, network) ->
                 probes.submit {
-                    PocketDriveApi(parseEndpoint(address), fingerprint, network, null).use { api ->
+                    PocketDriveApi(parseEndpoint(address), fingerprint, network, null, connectTimeoutSeconds = 4).use { api ->
                         val info = api.serverInfo()
                         val id = info.getString("serverId")
                         if ((expectedId.isNotEmpty() && id != expectedId) || info.optInt("protocolVersion") != 1) {

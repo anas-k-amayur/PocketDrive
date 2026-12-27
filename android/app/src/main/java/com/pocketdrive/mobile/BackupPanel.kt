@@ -28,8 +28,11 @@ import com.pocketdrive.mobile.backup.BackupEngine
 import com.pocketdrive.mobile.backup.BackupPreferences
 import com.pocketdrive.mobile.backup.BackupRecord
 import com.pocketdrive.mobile.backup.BackupSelectionPolicy
+import com.pocketdrive.mobile.backup.BackupStatus
 import com.pocketdrive.mobile.backup.BackupStatusRollup
 import com.pocketdrive.mobile.backup.BackupStore
+import com.pocketdrive.mobile.backup.BackupResumeWorker
+import com.pocketdrive.mobile.backup.BackupTransferService
 import com.pocketdrive.mobile.backup.DeletableItemDescriptor
 import com.pocketdrive.mobile.backup.Destination
 import com.pocketdrive.mobile.backup.FolderBackupPlan
@@ -39,6 +42,9 @@ import com.pocketdrive.mobile.backup.RemoteLibrary
 import com.pocketdrive.mobile.backup.RemoteMedia
 import com.pocketdrive.mobile.backup.RemoteThumbnailCache
 import com.pocketdrive.mobile.backup.StorageLocation
+import com.pocketdrive.mobile.backup.TransferSessionHub
+import com.pocketdrive.mobile.backup.TransferSessionPhase
+import com.pocketdrive.mobile.backup.TransferSnapshot
 import com.pocketdrive.mobile.backup.signature
 import com.pocketdrive.mobile.connection.ConnectedServer
 import com.pocketdrive.mobile.connection.PairingQr
@@ -86,9 +92,28 @@ class BackupPanel(private val activity: Activity) {
     @Volatile private var closed = false
     private var statusMessage = ""
     private var busy = false
-    private var progress: BackupEngine.Progress? = null
+    private var liveSnapshot: TransferSnapshot = TransferSessionHub.snapshot
+    private var lastObservedPhase: TransferSessionPhase = liveSnapshot.phase
     private var permissionAction: (() -> Unit)? = null
     private var deleteCandidates = emptyList<LocalMedia>()
+    private val transferListener: (TransferSnapshot) -> Unit = { snap ->
+        ui {
+            val prevPhase = lastObservedPhase
+            val prevCompleted = liveSnapshot.completedFiles
+            liveSnapshot = snap
+            lastObservedPhase = snap.phase
+            val now = android.os.SystemClock.elapsedRealtime()
+            val phaseChanged = snap.phase != prevPhase
+            val fileCompleted = snap.completedFiles != prevCompleted
+            if (phaseChanged || fileCompleted || !snap.isRunning || now - lastProgressRefresh >= 350) {
+                lastProgressRefresh = now
+                redraw()
+            }
+            if (phaseChanged || fileCompleted) {
+                reloadCachedRecordsAsync()
+            }
+        }
+    }
     private val library = RemoteLibrary(
         activity = activity,
         store = store,
@@ -120,6 +145,7 @@ class BackupPanel(private val activity: Activity) {
 
     fun start() {
         activity.contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer)
+        TransferSessionHub.addListener(transferListener)
         redraw()
         submit {
             val local = engine.catalog.scan()
@@ -156,6 +182,7 @@ class BackupPanel(private val activity: Activity) {
     fun close() {
         closed = true
         active = false
+        TransferSessionHub.removeListener(transferListener)
         clock.removeCallbacksAndMessages(null)
         activity.contentResolver.unregisterContentObserver(observer)
         tasks.execute { store.close() }
@@ -175,11 +202,25 @@ class BackupPanel(private val activity: Activity) {
         return cachedLibraryManifest.any { it.hash == hash && it.size == item.size }
     }
 
-    fun isBackingUp(): Boolean = progress != null
+    fun isBackingUp(): Boolean = liveSnapshot.isRunning
 
-    fun activeProgressSummary(): String? = progress?.let { p ->
-        val prefix = activeScopeLabel ?: "Backing up"
-        "$prefix · ${p.name} (${bytes(p.bytes)} / ${bytes(p.size)})"
+    fun activeProgressSummary(): String? {
+        if (!liveSnapshot.isRunning && liveSnapshot.phase != TransferSessionPhase.PAUSED) return null
+        val prefix = liveSnapshot.scopeLabel ?: activeScopeLabel ?: "Backing up"
+        val filePart = liveSnapshot.currentFileName?.let {
+            if (liveSnapshot.currentFileSize > 0L) " · $it (${bytes(liveSnapshot.currentBytes)} / ${bytes(liveSnapshot.currentFileSize)})"
+            else " · $it"
+        }.orEmpty()
+        val countPart = if (liveSnapshot.totalFiles > 0) " (${liveSnapshot.completedFiles}/${liveSnapshot.totalFiles})" else ""
+        val statePart = when (liveSnapshot.phase) {
+            TransferSessionPhase.WAITING_FOR_NETWORK -> " · Waiting for Wi-Fi"
+            TransferSessionPhase.WAITING_FOR_SERVER -> " · Waiting for PC"
+            TransferSessionPhase.RETRYING -> " · Retrying"
+            TransferSessionPhase.VERIFYING -> " · Verifying SHA-256"
+            TransferSessionPhase.PAUSED -> " · Paused"
+            else -> ""
+        }
+        return "$prefix$countPart$filePart$statePart"
     }
 
     fun pendingFolderBackupKey(): String? = preferences.pendingFolderBackup
@@ -194,14 +235,10 @@ class BackupPanel(private val activity: Activity) {
     }
 
     fun cancelBackup() {
-        preferences.paused = true
-        preferences.pendingFolderBackup = null
         activeScopeLabel = null
-        val current = session ?: run { redraw(); onChanged?.invoke(); return }
-        submit {
-            BackupEngine.operations.withLock { engine.cancel(current) }
-            publish(engine.destination(current), engine.catalog.scan())
-        }
+        BackupTransferService.cancel(activity)
+        redraw()
+        onChanged?.invoke()
     }
 
     fun status(item: LocalMedia): String {
@@ -214,7 +251,9 @@ class BackupPanel(private val activity: Activity) {
 
     private fun displayStatus(record: BackupRecord?): String =
         when {
-            record?.status == "backing_up" && progress == null -> "queued"
+            record?.status in setOf(BackupStatus.BACKING_UP, BackupStatus.VERIFYING) && !liveSnapshot.isRunning -> {
+                if (preferences.paused) BackupStatus.PAUSED else BackupStatus.QUEUED
+            }
             record != null -> record.status
             preferences.server.isBlank() -> "unknown"
             else -> "not_backed_up"
@@ -411,31 +450,29 @@ class BackupPanel(private val activity: Activity) {
         label: String,
         folderKey: String?,
     ) {
+        requestNotificationsIfNeeded()
         preferences.paused = false
+        val existingScope = preferences.pendingScopeKeys
+        val mergedScope = if (liveSnapshot.isRunning && existingScope != null) {
+            existingScope + targetKeys
+        } else {
+            targetKeys
+        }
         preferences.pendingFolderBackup = folderKey
+        preferences.pendingScopeKeys = mergedScope
+        preferences.pendingScopeLabel = label
         activeScopeLabel = label
         submit {
-            var completed = false
-            try {
-                BackupEngine.operations.withLock {
-                    val local = engine.catalog.scan()
-                    store.index(local)
-                    val target = engine.destination(current)
-                    engine.queue(target, local.filter { it.key in targetKeys && preferences.albumEnabled(it.albumKey) })
-                    publish(target, local)
-                    upload(current, local, scopeKeys = targetKeys)
-                    val remaining = store.records(target).values.count {
-                        it.key in targetKeys && it.status in setOf("queued", "backing_up")
-                    }
-                    completed = remaining == 0
-                    publish(target, local)
-                }
-            } finally {
-                if (completed || !preferences.paused) {
-                    if (folderKey != null && completed) preferences.pendingFolderBackup = null
-                }
-                activeScopeLabel = null
-                ui { redraw(); onChanged?.invoke() }
+            val local = engine.catalog.scan()
+            store.index(local)
+            val target = engine.destination(current)
+            val eligible = local.filter { it.key in targetKeys && preferences.albumEnabled(it.albumKey) }
+            engine.queue(target, eligible)
+            publish(target, local)
+            ui {
+                BackupTransferService.start(activity)
+                redraw()
+                onChanged?.invoke()
             }
         }
     }
@@ -630,6 +667,10 @@ class BackupPanel(private val activity: Activity) {
     }
 
     fun onPermissionResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode == NOTIFICATION_PERMISSION) {
+            redraw()
+            return true
+        }
         if (requestCode != ORIGINAL_PERMISSION) return false
         val action = permissionAction
         permissionAction = null
@@ -684,58 +725,59 @@ class BackupPanel(private val activity: Activity) {
             session = current
             preferences.connection(current.trusted.id, current.trusted.name, current.storage)
             val target = engine.destination(current)
-            BackupEngine.operations.withLock {
-                engine.reconcile(current, local)
-                if (current.storage.optBoolean("available") && !preferences.paused) {
-                    if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
-                        val saved = store.records(target)
-                        val candidates = local.map {
-                            BackupCandidate(it.key, it.albumKey, it.album, it.size, saved[it.key]?.status ?: "not_backed_up")
+            var shouldStartService = false
+            val locked = BackupEngine.operations.tryLock()
+            if (locked) {
+                try {
+                    engine.reconcile(current, local)
+                    if (current.storage.optBoolean("available") && !preferences.paused) {
+                        if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
+                            val saved = store.records(target)
+                            val candidates = local.map {
+                                BackupCandidate(it.key, it.albumKey, it.album, it.size, saved[it.key]?.status ?: "not_backed_up")
+                            }
+                            val autoKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
+                            engine.queue(target, local.filter { it.key in autoKeys }, automatic = true)
                         }
-                        val autoKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
-                        engine.queue(target, local.filter { it.key in autoKeys }, automatic = true)
+                        shouldStartService = store.hasPendingTransfers(target)
                     }
-                    publish(target, local)
-                    upload(current, local)
+                } finally {
+                    BackupEngine.operations.unlock()
                 }
             }
             publish(target, local)
+            if (shouldStartService && !liveSnapshot.isRunning && originalPermission()) {
+                ui {
+                    if (active) {
+                        BackupTransferService.start(activity)
+                    } else {
+                        BackupResumeWorker.enqueue(activity)
+                    }
+                }
+            }
         }
     }
 
-    private fun upload(current: ConnectedServer, local: List<LocalMedia>, scopeKeys: Set<String>? = null) {
-        val target = engine.destination(current)
-        try {
-            engine.uploadQueue(
-                current,
-                local,
-                paused = { closed || preferences.paused },
-                allowAutomatic = {
-                    preferences.automatic && preferences.albumEnabled(it.albumKey) &&
-                        AutomaticBackup.chargingAllowed(activity, preferences)
-                },
-                allowFolder = { preferences.albumEnabled(it.albumKey) },
-                scopeFilter = { scopeKeys == null || it.key in scopeKeys },
-            ) { value, row ->
-                ui {
-                    val changed = records[row.key]?.status != row.status
-                    progress = value
-                    records[row.key] = row
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (changed || value == null || now - lastProgressRefresh >= 400) {
-                        lastProgressRefresh = now
-                        redraw()
-                    }
-                    if (changed) onChanged?.invoke()
-                }
+    private fun reloadCachedRecordsAsync() {
+        if (closed) return
+        val target = cachedDestination() ?: return
+        tasks.execute {
+            if (closed) return@execute
+            val updated = store.records(target)
+            val serverId = target.server
+            val locs = if (serverId.isNotBlank()) store.locations(serverId) else emptyList()
+            val flds = if (serverId.isNotBlank()) store.folders(serverId) else emptyList()
+            val reps = if (serverId.isNotBlank()) store.allReplicas(serverId).groupBy { it.sha256 } else emptyMap()
+            val lib = if (serverId.isNotBlank()) store.allLibraryManifest(serverId) else emptyList()
+            ui {
+                records = updated.toMutableMap()
+                knownLocations = locs
+                knownFolders = flds
+                cachedReplicasByHash = reps
+                cachedLibraryManifest = lib
+                redraw()
+                onChanged?.invoke()
             }
-        } catch (error: java.io.IOException) {
-            session = if (error is ApiFailure && error.status in setOf(409, 503, 507)) {
-                val storage = runCatching { current.open().use { it.storage() } }.getOrNull()
-                storage?.let { current.copy(storage = it) }
-            } else null
-            publish(target, local)
-            throw error
         }
     }
 
@@ -800,10 +842,7 @@ class BackupPanel(private val activity: Activity) {
             else "Backup destination unavailable (${storage?.optString("name").orEmpty()})",
             "$pending pending" + (if (offlineBacked > 0) " · $offlineBacked backed up offline" else "") + " · Last backup ${date(backup)}",
         )
-        progress?.let {
-            val prefix = activeScopeLabel ?: "Backing up"
-            summary += "$prefix · ${it.name} · ${bytes(it.bytes)} of ${bytes(it.size)}"
-        }
+        activeProgressSummary()?.let { summary += it }
         if (statusMessage.isNotBlank()) summary += statusMessage
         connectionLabel.text = summary.joinToString("\n")
         reconnect.isEnabled = !busy
@@ -850,30 +889,57 @@ class BackupPanel(private val activity: Activity) {
             }
             container.addView(label("Known storage locations:\n$locLines", 13f))
         }
-        progress?.let {
-            val prefix = activeScopeLabel ?: "Backing up"
-            container.addView(label("$prefix · ${it.name}", 13f))
+        if (liveSnapshot.isRunning || liveSnapshot.phase == TransferSessionPhase.PAUSED) {
+            val prefix = liveSnapshot.scopeLabel ?: activeScopeLabel ?: "Backing up"
+            val name = liveSnapshot.currentFileName?.let { " · $it" }.orEmpty()
+            val countText = if (liveSnapshot.totalFiles > 0) " (${liveSnapshot.completedFiles}/${liveSnapshot.totalFiles})" else ""
+            container.addView(label("$prefix$countText$name", 13f))
             container.addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
-                progress = if (it.size == 0L) max else (it.bytes * max / it.size).toInt()
+                isIndeterminate = liveSnapshot.isWaiting || liveSnapshot.phase == TransferSessionPhase.VERIFYING
+                if (!isIndeterminate) {
+                    progress = if (liveSnapshot.currentFileSize > 0L) {
+                        (liveSnapshot.currentBytes * max / liveSnapshot.currentFileSize).toInt().coerceIn(0, max)
+                    } else liveSnapshot.progressPercent()
+                }
             })
             val remaining = pendingAll.sumOf { item ->
                 val row = records[item.key]
-                if (row?.status in setOf("queued", "backing_up")) (item.size - (row?.progress ?: 0L)).coerceAtLeast(0)
+                if (row?.status in BackupStatus.PENDING_QUEUE_STATES) (item.size - (row?.progress ?: 0L)).coerceAtLeast(0)
                 else 0L
             }
-            val eta = if (it.bytesPerSecond > 0) "About ${remaining / it.bytesPerSecond} s for the queue" else "Calculating"
-            container.addView(label("${bytes(it.bytesPerSecond)}/s · $eta"))
+            val speedText = if (liveSnapshot.bytesPerSecond > 0L && liveSnapshot.phase == TransferSessionPhase.UPLOADING) {
+                val eta = "About ${remaining / liveSnapshot.bytesPerSecond} s for the queue"
+                "${bytes(liveSnapshot.bytesPerSecond)}/s · $eta"
+            } else {
+                liveSnapshot.statusText ?: when (liveSnapshot.phase) {
+                    TransferSessionPhase.WAITING_FOR_NETWORK -> "Waiting for Wi-Fi connection"
+                    TransferSessionPhase.WAITING_FOR_SERVER -> "Waiting for Windows PC"
+                    TransferSessionPhase.RETRYING -> "Reconnecting…"
+                    TransferSessionPhase.VERIFYING -> "Verifying SHA-256 on Windows"
+                    TransferSessionPhase.PAUSED -> "Paused · progress saved"
+                    else -> "Preparing…"
+                }
+            }
+            container.addView(label(speedText))
         }
+        val hasPausedOrQueued = records.values.any { it.status in BackupStatus.PENDING_QUEUE_STATES }
         container.addView(button("Back up now (included folders)", available && !busy) { backupNow() })
         if (offlineIncluded.isNotEmpty()) {
             container.addView(button("Copy ${offlineIncluded.size} offline-backed items to active location", available && !busy) {
                 backup(offlineIncluded.map { it.key })
             })
         }
-        container.addView(button("Pause backup", available && !preferences.paused) { preferences.paused = true; redraw() })
-        container.addView(button("Resume backup", available && preferences.paused && !busy) { preferences.paused = false; refresh() })
-        container.addView(button("Cancel backup", available) { cancelBackup() })
+        container.addView(button("Pause backup", (liveSnapshot.isRunning || hasPausedOrQueued) && !preferences.paused) {
+            BackupTransferService.pause(activity)
+            redraw()
+        })
+        container.addView(button("Resume backup", preferences.paused || (hasPausedOrQueued && !liveSnapshot.isRunning && !busy)) {
+            requestNotificationsIfNeeded()
+            BackupTransferService.resume(activity)
+            redraw()
+        })
+        container.addView(button("Cancel backup", liveSnapshot.isRunning || hasPausedOrQueued) { cancelBackup() })
         container.addView(button("Retry failed items", available && !busy && failed.isNotEmpty()) { backup(failed.map { it.key }) })
         container.addView(button("Folder backup settings") { chooseAlbums() })
         container.addView(button(if (preferences.automatic) "Disable automatic backup" else "Enable automatic backup") {
@@ -1057,6 +1123,15 @@ class BackupPanel(private val activity: Activity) {
         }
     }
 
+    private fun requestNotificationsIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val uiPrefs = activity.getSharedPreferences("gallery_ui", android.content.Context.MODE_PRIVATE)
+        if (uiPrefs.getBoolean("asked_notifications", false)) return
+        uiPrefs.edit().putBoolean("asked_notifications", true).apply()
+        activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+    }
+
     private fun originalPermission() = activity.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
 
@@ -1082,5 +1157,6 @@ class BackupPanel(private val activity: Activity) {
     companion object {
         private const val ORIGINAL_PERMISSION = 716
         private const val DELETE_REQUEST = 717
+        private const val NOTIFICATION_PERMISSION = 718
     }
 }
