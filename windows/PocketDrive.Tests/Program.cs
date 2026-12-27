@@ -172,6 +172,7 @@ try
     }
     await MultiLocationRegression.RunAll();
     await CopyJobRegression.RunAll();
+    await BackupManagementRegression.RunAll();
     Console.WriteLine("PASS: localhost HTTPS identity, pairing, authorization, echo, restart recovery, upload, Range download, SHA-256, cancellation and revocation.");
 }
 finally

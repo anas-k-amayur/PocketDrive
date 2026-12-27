@@ -21,13 +21,22 @@ import android.widget.TextView
 import com.google.zxing.integration.android.IntentIntegrator
 import com.pocketdrive.mobile.backup.AuthorizedFolder
 import com.pocketdrive.mobile.backup.AutomaticBackup
+import com.pocketdrive.mobile.backup.BackupCandidate
+import com.pocketdrive.mobile.backup.BackupDeleteResult
+import com.pocketdrive.mobile.backup.BackupDeletionPlanner
 import com.pocketdrive.mobile.backup.BackupEngine
 import com.pocketdrive.mobile.backup.BackupPreferences
 import com.pocketdrive.mobile.backup.BackupRecord
+import com.pocketdrive.mobile.backup.BackupSelectionPolicy
 import com.pocketdrive.mobile.backup.BackupStatusRollup
 import com.pocketdrive.mobile.backup.BackupStore
+import com.pocketdrive.mobile.backup.DeletableItemDescriptor
 import com.pocketdrive.mobile.backup.Destination
+import com.pocketdrive.mobile.backup.FolderBackupPlan
+import com.pocketdrive.mobile.backup.OfflineLibraryItem
+import com.pocketdrive.mobile.backup.OfflineLibraryModel
 import com.pocketdrive.mobile.backup.RemoteLibrary
+import com.pocketdrive.mobile.backup.RemoteMedia
 import com.pocketdrive.mobile.backup.RemoteThumbnailCache
 import com.pocketdrive.mobile.backup.StorageLocation
 import com.pocketdrive.mobile.backup.signature
@@ -45,8 +54,9 @@ import kotlin.concurrent.withLock
 class BackupPanel(private val activity: Activity) {
     private val preferences = BackupPreferences(activity)
     private val connections = ServerConnection(activity)
+    private val thumbCache = RemoteThumbnailCache(activity)
     private val store = BackupStore(activity)
-    private val engine = BackupEngine(activity, store)
+    private val engine = BackupEngine(activity, store, thumbCache)
     private val tasks = Executors.newSingleThreadExecutor()
     private val clock = Handler(Looper.getMainLooper())
     private val connectionLabel = TextView(activity)
@@ -61,13 +71,16 @@ class BackupPanel(private val activity: Activity) {
     }
 
     var onChanged: (() -> Unit)? = null
+    var onMediaRestored: (() -> Unit)? = null
     private var details: LinearLayout? = null
     private var media = emptyList<LocalMedia>()
     private var records = mutableMapOf<String, BackupRecord>()
     private var knownLocations = emptyList<StorageLocation>()
     private var knownFolders = emptyList<AuthorizedFolder>()
     private var cachedReplicasByHash = emptyMap<String, List<com.pocketdrive.mobile.backup.RemoteReplica>>()
+    private var cachedLibraryManifest = emptyList<RemoteMedia>()
     private var lastProgressRefresh = 0L
+    private var activeScopeLabel: String? = null
     @Volatile private var session: ConnectedServer? = null
     @Volatile private var active = false
     @Volatile private var closed = false
@@ -76,8 +89,21 @@ class BackupPanel(private val activity: Activity) {
     private var progress: BackupEngine.Progress? = null
     private var permissionAction: (() -> Unit)? = null
     private var deleteCandidates = emptyList<LocalMedia>()
-    private val thumbCache = RemoteThumbnailCache(activity)
-    private val library = RemoteLibrary(activity, thumbCache) { action -> submit(action = action) }
+    private val library = RemoteLibrary(
+        activity = activity,
+        store = store,
+        diskCache = thumbCache,
+        work = { action -> submit(action = action) },
+        onDeleteRequested = { item -> requestDeleteLibraryItem(item) },
+        onMarkMissing = { serverId, locationId, replicaId ->
+            engine.markReplicaMissing(serverId, locationId, replicaId)
+            publish(cachedDestination(), media)
+        },
+        onRestored = {
+            onMediaRestored?.invoke()
+            publish(cachedDestination(), engine.catalog.scan())
+        },
+    )
     private val tick = object : Runnable {
         override fun run() {
             if (active) refresh()
@@ -104,12 +130,14 @@ class BackupPanel(private val activity: Activity) {
             val locs = if (serverId.isNotBlank()) store.locations(serverId) else emptyList()
             val flds = if (serverId.isNotBlank()) store.folders(serverId) else emptyList()
             val reps = if (serverId.isNotBlank()) store.allReplicas(serverId).groupBy { it.sha256 } else emptyMap()
+            val lib = if (serverId.isNotBlank()) store.allLibraryManifest(serverId) else emptyList()
             ui {
                 media = local
                 records = cached.toMutableMap()
                 knownLocations = locs
                 knownFolders = flds
                 cachedReplicasByHash = reps
+                cachedLibraryManifest = lib
                 redraw()
                 onChanged?.invoke()
                 refresh()
@@ -137,6 +165,44 @@ class BackupPanel(private val activity: Activity) {
     fun status(key: String): String = displayStatus(records[key])
 
     fun canBackup(): Boolean = session?.storage?.optBoolean("available") == true
+
+    fun canDeleteBackup(item: LocalMedia): Boolean = session != null && hasNonDeletedBackup(item)
+
+    fun hasNonDeletedBackup(item: LocalMedia): Boolean {
+        val record = records[item.key]
+        if (record?.remoteId != null && cachedLibraryManifest.any { it.id == record.remoteId }) return true
+        val hash = record?.hash ?: return false
+        return cachedLibraryManifest.any { it.hash == hash && it.size == item.size }
+    }
+
+    fun isBackingUp(): Boolean = progress != null
+
+    fun activeProgressSummary(): String? = progress?.let { p ->
+        val prefix = activeScopeLabel ?: "Backing up"
+        "$prefix · ${p.name} (${bytes(p.bytes)} / ${bytes(p.size)})"
+    }
+
+    fun pendingFolderBackupKey(): String? = preferences.pendingFolderBackup
+
+    fun folderInclusionSummary(): String {
+        val allKeys = media.mapTo(linkedSetOf()) { it.albumKey }
+        if (allKeys.isEmpty()) return "No folders detected yet"
+        val excluded = preferences.excludedAlbums(allKeys).size
+        val included = allKeys.size - excluded
+        return if (excluded == 0) "$included of ${allKeys.size} folders included"
+        else "$included of ${allKeys.size} folders included · $excluded excluded"
+    }
+
+    fun cancelBackup() {
+        preferences.paused = true
+        preferences.pendingFolderBackup = null
+        activeScopeLabel = null
+        val current = session ?: run { redraw(); onChanged?.invoke(); return }
+        submit {
+            BackupEngine.operations.withLock { engine.cancel(current) }
+            publish(engine.destination(current), engine.catalog.scan())
+        }
+    }
 
     fun status(item: LocalMedia): String {
         val record = records[item.key]
@@ -184,6 +250,149 @@ class BackupPanel(private val activity: Activity) {
 
     fun setAlbumEnabled(album: String, enabled: Boolean) {
         preferences.setAlbumEnabled(album, enabled)
+        redraw()
+        onChanged?.invoke()
+    }
+
+    fun backupNow() = withOriginalPermission {
+        val current = session?.takeIf { it.storage.optBoolean("available") }
+        if (current == null) {
+            statusMessage = "Connect to an available backup destination."
+            redraw()
+            return@withOriginalPermission
+        }
+        val candidates = media.map {
+            BackupCandidate(it.key, it.albumKey, it.album, it.size, status(it))
+        }
+        val eligible = BackupSelectionPolicy.eligibleForBackupNow(candidates, preferences::albumEnabled)
+        if (eligible.isEmpty()) {
+            val excludedCount = preferences.excludedAlbums(media.mapTo(linkedSetOf()) { it.albumKey }).size
+            val msg = if (excludedCount > 0) {
+                "No pending items in included folders ($excludedCount folder(s) currently excluded)."
+            } else {
+                "All items in included folders are already backed up."
+            }
+            AlertDialog.Builder(activity).setTitle("Back up now").setMessage(msg)
+                .setPositiveButton("OK", null).show()
+            return@withOriginalPermission
+        }
+        runScopedBackup(
+            current = current,
+            targetKeys = eligible.toSet(),
+            label = "Backing up included folders",
+            folderKey = null,
+        )
+    }
+
+    fun backupFolder(albumKey: String, albumName: String, folderItems: List<LocalMedia>) {
+        val candidates = folderItems.map {
+            BackupCandidate(it.key, it.albumKey, it.album, it.size, status(it))
+        }
+        when (val plan = BackupSelectionPolicy.planFolderBackup(albumKey, albumName, candidates, preferences::albumEnabled)) {
+            is FolderBackupPlan.Excluded -> {
+                AlertDialog.Builder(activity)
+                    .setTitle("Folder Excluded from Backup")
+                    .setMessage(
+                        "${plan.albumName} is currently excluded from backup. " +
+                            "Include this folder in backup settings before starting a folder backup.\n\n" +
+                            "Existing backups are preserved regardless of this setting.",
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Include Folder") { _, _ ->
+                        setAlbumEnabled(albumKey, true)
+                        backupFolder(albumKey, albumName, folderItems)
+                    }
+                    .show()
+            }
+            is FolderBackupPlan.Ready -> {
+                val current = session?.takeIf { it.storage.optBoolean("available") }
+                if (current == null) {
+                    AlertDialog.Builder(activity)
+                        .setTitle("Backup storage disconnected")
+                        .setMessage("Connect to your Windows PC with an available backup drive before backing up ${plan.albumName}.")
+                        .setPositiveButton("OK", null).show()
+                    return
+                }
+                if (plan.pendingKeys.isEmpty()) {
+                    AlertDialog.Builder(activity)
+                        .setTitle(plan.albumName)
+                        .setMessage("All ${plan.totalCount} item(s) in ${plan.albumName} are already backed up.")
+                        .setPositiveButton("OK", null).show()
+                    return
+                }
+                val offlineNote = if (plan.offlineCount > 0) "\n${plan.offlineCount} already backed up on an offline drive." else ""
+                val destName = current.storage.optString("name", "Windows backup drive")
+                val actionLabel = if (preferences.pendingFolderBackup == albumKey) "Resume Backup" else "Start Backup"
+                AlertDialog.Builder(activity)
+                    .setTitle("Back up ${plan.albumName}?")
+                    .setMessage(
+                        "Folder: ${plan.albumName}\n" +
+                            "Total items: ${plan.totalCount}\n" +
+                            "Already backed up: ${plan.backedUpCount}$offlineNote\n" +
+                            "To back up now: ${plan.pendingKeys.size} (${bytes(plan.pendingBytes)})\n" +
+                            "Destination: $destName\n\n" +
+                            "Uses resumable transfers and SHA-256 deduplication.",
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton(actionLabel) { _, _ ->
+                        withOriginalPermission {
+                            runScopedBackup(
+                                current = current,
+                                targetKeys = plan.pendingKeys.toSet(),
+                                label = "Backing up folder: ${plan.albumName}",
+                                folderKey = albumKey,
+                            )
+                        }
+                    }
+                    .show()
+            }
+        }
+    }
+
+    fun backupSelected(items: List<LocalMedia>, onStarted: () -> Unit) {
+        if (items.isEmpty()) return
+        val candidates = items.map { BackupCandidate(it.key, it.albumKey, it.album, it.size, status(it)) }
+        val validation = BackupSelectionPolicy.validateBulkBackup(candidates, preferences::albumEnabled)
+        if (validation.excludedFolders.isNotEmpty()) {
+            val names = validation.excludedFolders.joinToString(", ") { it.second }
+            AlertDialog.Builder(activity)
+                .setTitle("Excluded Folder Selected")
+                .setMessage(
+                    "Selected items belong to excluded folder(s): $names.\n\n" +
+                        "Include the folder(s) first before backing up their media.",
+                )
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Include Folder(s)") { _, _ ->
+                    validation.excludedFolders.forEach { (key, _) -> preferences.setAlbumEnabled(key, true) }
+                    redraw()
+                    onChanged?.invoke()
+                    backupSelected(items, onStarted)
+                }
+                .show()
+            return
+        }
+        val current = session?.takeIf { it.storage.optBoolean("available") }
+        if (current == null) {
+            statusMessage = "Connect to an available backup destination."
+            redraw()
+            return
+        }
+        if (validation.eligibleKeys.isEmpty()) {
+            AlertDialog.Builder(activity).setTitle("Back up selected")
+                .setMessage("All selected items are already backed up to the active destination.")
+                .setPositiveButton("OK", null).show()
+            onStarted()
+            return
+        }
+        withOriginalPermission {
+            runScopedBackup(
+                current = current,
+                targetKeys = validation.eligibleKeys.toSet(),
+                label = "Backing up ${validation.eligibleKeys.size} selected item(s)",
+                folderKey = null,
+            )
+            onStarted()
+        }
     }
 
     fun backup(keys: Collection<String>) = withOriginalPermission {
@@ -193,16 +402,200 @@ class BackupPanel(private val activity: Activity) {
             redraw()
             return@withOriginalPermission
         }
+        runScopedBackup(current, keys.toSet(), "Backing up selected items", folderKey = null)
+    }
+
+    private fun runScopedBackup(
+        current: ConnectedServer,
+        targetKeys: Set<String>,
+        label: String,
+        folderKey: String?,
+    ) {
         preferences.paused = false
+        preferences.pendingFolderBackup = folderKey
+        activeScopeLabel = label
         submit {
-            BackupEngine.operations.withLock {
-                val local = engine.catalog.scan()
-                store.index(local)
-                val target = engine.destination(current)
-                engine.queue(target, local.filter { it.key in keys })
-                publish(target, local)
-                upload(current, local)
-                publish(target, local)
+            var completed = false
+            try {
+                BackupEngine.operations.withLock {
+                    val local = engine.catalog.scan()
+                    store.index(local)
+                    val target = engine.destination(current)
+                    engine.queue(target, local.filter { it.key in targetKeys && preferences.albumEnabled(it.albumKey) })
+                    publish(target, local)
+                    upload(current, local, scopeKeys = targetKeys)
+                    val remaining = store.records(target).values.count {
+                        it.key in targetKeys && it.status in setOf("queued", "backing_up")
+                    }
+                    completed = remaining == 0
+                    publish(target, local)
+                }
+            } finally {
+                if (completed || !preferences.paused) {
+                    if (folderKey != null && completed) preferences.pendingFolderBackup = null
+                }
+                activeScopeLabel = null
+                ui { redraw(); onChanged?.invoke() }
+            }
+        }
+    }
+
+    fun requestDeleteBackups(items: List<LocalMedia>, onDone: () -> Unit = {}) {
+        if (items.isEmpty()) return
+        val current = session
+        if (current == null) {
+            AlertDialog.Builder(activity)
+                .setTitle("Cannot Delete Backups Offline")
+                .setMessage("Connect to your Windows PC to delete backup copies. No backups or Android originals were modified.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val serverId = current.trusted.id
+        submit {
+            val manifest = store.allLibraryManifest(serverId)
+            val locMap = store.locations(serverId).associateBy { it.id }
+            val descriptors = items.map { item ->
+                val rec = records[item.key]
+                val matching = manifest.filter { rep ->
+                    (rec?.remoteId != null && rep.id == rec.remoteId) ||
+                        (rec?.hash != null && rep.hash == rec.hash && rep.size == item.size)
+                }
+                DeletableItemDescriptor(item.key, hasLocalOriginal = true, replicas = matching)
+            }
+            val plan = BackupDeletionPlanner.plan(descriptors, locMap, serverConnected = true)
+            ui { showDeleteConfirmation(current, plan, onDone) }
+        }
+    }
+
+    fun requestDeleteLibraryItem(item: OfflineLibraryItem) {
+        val current = session
+        if (current == null) {
+            AlertDialog.Builder(activity)
+                .setTitle("Cannot Delete Backups Offline")
+                .setMessage(OfflineLibraryModel.DISCONNECTED_MESSAGE)
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val serverId = current.trusted.id
+        submit {
+            val locMap = store.locations(serverId).associateBy { it.id }
+            val descriptor = DeletableItemDescriptor(
+                itemKey = item.assetId,
+                hasLocalOriginal = item.isLocalOnAndroid,
+                replicas = item.replicas.map { it.media },
+            )
+            val plan = BackupDeletionPlanner.plan(listOf(descriptor), locMap, serverConnected = true)
+            ui { showDeleteConfirmation(current, plan) {} }
+        }
+    }
+
+    private fun showDeleteConfirmation(
+        current: ConnectedServer,
+        plan: com.pocketdrive.mobile.backup.DeletionScopePlan,
+        onDone: () -> Unit,
+    ) {
+        if (plan.buckets.isEmpty()) {
+            AlertDialog.Builder(activity)
+                .setTitle("No Backups Found")
+                .setMessage("None of the selected items have a backed-up copy on Windows storage.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+
+        val body = column()
+        val intro = buildString {
+            append("This action deletes ONLY the selected backup copies from Windows storage.\n")
+            append("Original photos and videos on this Android device will NOT be deleted.")
+            if (plan.unbackedSelectedCount > 0) {
+                append("\n\n${plan.unbackedSelectedCount} selected item(s) have no Windows backup and will be skipped.")
+            }
+            if (plan.backupOnlyCount > 0) {
+                append("\n\nWARNING: ${plan.backupOnlyCount} item(s) no longer exist on Android. Deleting their only backup may permanently remove access to them.")
+            }
+            if (plan.buckets.size > 1) {
+                append("\n\nChoose which Windows storage location(s) to delete from. Unchecked locations will keep their backup copies.")
+            }
+        }
+        body.addView(label(intro, 13f))
+
+        val selectedLocations = linkedSetOf<String>()
+        for (bucket in plan.buckets) {
+            val cb = CheckBox(activity).apply {
+                val stateNote = if (bucket.available) "${bucket.itemCount} copy/copies · ${bytes(bucket.totalBytes)}"
+                else "${bucket.healthLabel} — reconnect to delete (${bucket.itemCount} copy/copies)"
+                text = "${bucket.friendlyMount}\n$stateNote"
+                isEnabled = bucket.available
+                isChecked = bucket.available && plan.buckets.count { it.available } == 1
+                if (isChecked) selectedLocations.add(bucket.locationId)
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) selectedLocations.add(bucket.locationId)
+                    else selectedLocations.remove(bucket.locationId)
+                }
+            }
+            body.addView(cb)
+        }
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Delete Backup Copies?")
+            .setView(ScrollView(activity).apply { addView(body) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete Backup", null)
+            .create()
+
+        dialog.setOnShowListener {
+            val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            if (!plan.hasAvailableTarget) {
+                positive.isEnabled = false
+                body.addView(label("No selected storage location is currently connected. Reconnect the backup drive to delete these backups.", 13f))
+            }
+            positive.setOnClickListener {
+                val targets = plan.targetsForLocations(selectedLocations)
+                if (targets.isEmpty()) {
+                    statusMessage = "Select at least one connected storage location to delete from."
+                    redraw()
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                executeBackupDeletion(current, targets, plan.hasUnselectedBackupLocation(selectedLocations), onDone)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun executeBackupDeletion(
+        current: ConnectedServer,
+        targets: List<Pair<String, String>>,
+        keptOtherLocations: Boolean,
+        onDone: () -> Unit,
+    ) {
+        submit {
+            val result: BackupDeleteResult = BackupEngine.operations.withLock {
+                engine.deleteBackups(current, targets)
+            }
+            val local = engine.catalog.scan()
+            val target = engine.destination(current)
+            runCatching {
+                BackupEngine.operations.withLock { engine.reconcile(current, local) }
+            }
+            publish(target, local)
+            ui {
+                val sharedCount = result.results.count { it.sharedFilePreserved }
+                val message = buildString {
+                    append("Deleted: ${result.deletedCount}")
+                    if (result.unavailableCount > 0) append("\nUnavailable (drive disconnected, NOT deleted): ${result.unavailableCount}")
+                    if (result.conflictCount > 0) append("\nSkipped (copy in progress): ${result.conflictCount}")
+                    if (result.notFoundCount > 0) append("\nNot found / not authorized: ${result.notFoundCount}")
+                    if (result.failedCount > 0) append("\nFailed: ${result.failedCount}")
+                    if (sharedCount > 0) append("\n\n$sharedCount deduplicated file(s) were preserved on disk because another backup still shares them.")
+                    if (keptOtherLocations) append("\nBackup copies on unselected storage locations were kept.")
+                    append("\nOriginal photos and videos on Android were not touched.")
+                }
+                AlertDialog.Builder(activity)
+                    .setTitle(if (result.failedCount + result.unavailableCount + result.conflictCount == 0) "Backup Deleted" else "Backup Delete Summary")
+                    .setMessage(message)
+                    .setPositiveButton("OK", null)
+                    .show()
+                onDone()
             }
         }
     }
@@ -233,7 +626,7 @@ class BackupPanel(private val activity: Activity) {
                     AutomaticBackup.schedule(activity, preferences)
                 }
             })
-            addView(button("Select backup albums") { chooseAlbums() })
+            addView(button("Folder backup settings") { chooseAlbums() })
     }
 
     fun onPermissionResult(requestCode: Int, grantResults: IntArray): Boolean {
@@ -296,9 +689,11 @@ class BackupPanel(private val activity: Activity) {
                 if (current.storage.optBoolean("available") && !preferences.paused) {
                     if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
                         val saved = store.records(target)
-                        engine.queue(target, local.filter {
-                            preferences.albumEnabled(it.albumKey) && saved[it.key]?.status != "failed"
-                        }, automatic = true)
+                        val candidates = local.map {
+                            BackupCandidate(it.key, it.albumKey, it.album, it.size, saved[it.key]?.status ?: "not_backed_up")
+                        }
+                        val autoKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
+                        engine.queue(target, local.filter { it.key in autoKeys }, automatic = true)
                     }
                     publish(target, local)
                     upload(current, local)
@@ -308,12 +703,20 @@ class BackupPanel(private val activity: Activity) {
         }
     }
 
-    private fun upload(current: ConnectedServer, local: List<LocalMedia>) {
+    private fun upload(current: ConnectedServer, local: List<LocalMedia>, scopeKeys: Set<String>? = null) {
         val target = engine.destination(current)
         try {
-            engine.uploadQueue(current, local, { closed || preferences.paused },
-                { preferences.automatic && preferences.albumEnabled(it.albumKey) &&
-                    AutomaticBackup.chargingAllowed(activity, preferences) }) { value, row ->
+            engine.uploadQueue(
+                current,
+                local,
+                paused = { closed || preferences.paused },
+                allowAutomatic = {
+                    preferences.automatic && preferences.albumEnabled(it.albumKey) &&
+                        AutomaticBackup.chargingAllowed(activity, preferences)
+                },
+                allowFolder = { preferences.albumEnabled(it.albumKey) },
+                scopeFilter = { scopeKeys == null || it.key in scopeKeys },
+            ) { value, row ->
                 ui {
                     val changed = records[row.key]?.status != row.status
                     progress = value
@@ -342,12 +745,14 @@ class BackupPanel(private val activity: Activity) {
         val locs = if (serverId.isNotBlank()) store.locations(serverId) else emptyList()
         val flds = if (serverId.isNotBlank()) store.folders(serverId) else emptyList()
         val reps = if (serverId.isNotBlank()) store.allReplicas(serverId).groupBy { it.sha256 } else emptyMap()
+        val lib = if (serverId.isNotBlank()) store.allLibraryManifest(serverId) else emptyList()
         ui {
             media = local
             records = updated.toMutableMap()
             knownLocations = locs
             knownFolders = flds
             cachedReplicasByHash = reps
+            cachedLibraryManifest = lib
             redraw()
             onChanged?.invoke()
         }
@@ -395,7 +800,10 @@ class BackupPanel(private val activity: Activity) {
             else "Backup destination unavailable (${storage?.optString("name").orEmpty()})",
             "$pending pending" + (if (offlineBacked > 0) " · $offlineBacked backed up offline" else "") + " · Last backup ${date(backup)}",
         )
-        progress?.let { summary += "Backing up ${it.name} · ${bytes(it.bytes)} of ${bytes(it.size)}" }
+        progress?.let {
+            val prefix = activeScopeLabel ?: "Backing up"
+            summary += "$prefix · ${it.name} · ${bytes(it.bytes)} of ${bytes(it.size)}"
+        }
         if (statusMessage.isNotBlank()) summary += statusMessage
         connectionLabel.text = summary.joinToString("\n")
         reconnect.isEnabled = !busy
@@ -411,9 +819,10 @@ class BackupPanel(private val activity: Activity) {
         val storage = session?.storage ?: preferences.storage
         val backedLive = media.count { status(it) == "backed_up" }
         val backedOffline = media.count { status(it) == "backed_up_offline" }
-        val pending = media.filter { status(it) !in setOf("backed_up", "backed_up_offline") }
-        val offlineItems = media.filter { status(it) == "backed_up_offline" }
-        val failed = pending.filter { status(it) == "failed" }
+        val pendingAll = media.filter { status(it) !in setOf("backed_up", "backed_up_offline") }
+        val pendingIncluded = pendingAll.filter { preferences.albumEnabled(it.albumKey) }
+        val offlineIncluded = media.filter { status(it) == "backed_up_offline" && preferences.albumEnabled(it.albumKey) }
+        val failed = pendingIncluded.filter { status(it) == "failed" }
         val videos = media.count { it.isVideo }
         container.addView(label("Backup", 24f))
         if (knownFolders.isNotEmpty()) {
@@ -423,8 +832,10 @@ class BackupPanel(private val activity: Activity) {
         container.addView(label(
             "${media.size - videos} photos · $videos videos\n" +
                 "$backedLive backed up (available) · $backedOffline backed up (drive offline)\n" +
-                "${pending.size} pending · ${failed.size} failed · ${bytes(pending.sumOf { it.size })} pending",
+                "${pendingIncluded.size} pending in included folders · ${pendingAll.size - pendingIncluded.size} skipped (excluded)\n" +
+                "${failed.size} failed · ${bytes(pendingIncluded.sumOf { it.size })} pending",
         ))
+        container.addView(label("Folders: ${folderInclusionSummary()}", 13f))
         container.addView(label("Last backup ${date(records.values.maxOfOrNull { it.backedAt } ?: 0L)}"))
         storage?.let {
             val free = if (it.has("freeBytes") && !it.isNull("freeBytes")) it.optLong("freeBytes") else null
@@ -440,11 +851,13 @@ class BackupPanel(private val activity: Activity) {
             container.addView(label("Known storage locations:\n$locLines", 13f))
         }
         progress?.let {
+            val prefix = activeScopeLabel ?: "Backing up"
+            container.addView(label("$prefix · ${it.name}", 13f))
             container.addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
                 progress = if (it.size == 0L) max else (it.bytes * max / it.size).toInt()
             })
-            val remaining = pending.sumOf { item ->
+            val remaining = pendingAll.sumOf { item ->
                 val row = records[item.key]
                 if (row?.status in setOf("queued", "backing_up")) (item.size - (row?.progress ?: 0L)).coerceAtLeast(0)
                 else 0L
@@ -452,24 +865,17 @@ class BackupPanel(private val activity: Activity) {
             val eta = if (it.bytesPerSecond > 0) "About ${remaining / it.bytesPerSecond} s for the queue" else "Calculating"
             container.addView(label("${bytes(it.bytesPerSecond)}/s · $eta"))
         }
-        container.addView(button("Back up now", available && !busy) { backup(pending.map { it.key }) })
-        if (offlineItems.isNotEmpty()) {
-            container.addView(button("Copy ${offlineItems.size} offline-backed items to active location", available && !busy) {
-                backup(offlineItems.map { it.key })
+        container.addView(button("Back up now (included folders)", available && !busy) { backupNow() })
+        if (offlineIncluded.isNotEmpty()) {
+            container.addView(button("Copy ${offlineIncluded.size} offline-backed items to active location", available && !busy) {
+                backup(offlineIncluded.map { it.key })
             })
         }
         container.addView(button("Pause backup", available && !preferences.paused) { preferences.paused = true; redraw() })
         container.addView(button("Resume backup", available && preferences.paused && !busy) { preferences.paused = false; refresh() })
-        container.addView(button("Cancel backup", available) {
-            preferences.paused = true
-            val current = session ?: return@button
-            submit {
-                BackupEngine.operations.withLock { engine.cancel(current) }
-                publish(engine.destination(current), engine.catalog.scan())
-            }
-        })
+        container.addView(button("Cancel backup", available) { cancelBackup() })
         container.addView(button("Retry failed items", available && !busy && failed.isNotEmpty()) { backup(failed.map { it.key }) })
-        container.addView(button("Select backup albums") { chooseAlbums() })
+        container.addView(button("Folder backup settings") { chooseAlbums() })
         container.addView(button(if (preferences.automatic) "Disable automatic backup" else "Enable automatic backup") {
             if (preferences.automatic) {
                 preferences.automatic = false
@@ -482,21 +888,58 @@ class BackupPanel(private val activity: Activity) {
             }
         })
         // Backup Library remains accessible offline using locally cached SQLite metadata & thumbnails.
-        container.addView(button(if (available) "Backup library" else "Backup library (offline cache)",
+        container.addView(button(if (available) "Offline Backup Library" else "Offline Backup Library (offline cache)",
             !busy && preferences.server.isNotBlank()) { openLibrary() })
         // Free Up Space strictly requires live verified backups on an available destination.
         container.addView(button("Free up space", available && !busy && backedLive > 0) { freeSpace() })
+
+        val recent = cachedLibraryManifest.sortedByDescending { it.backedUp }.take(5)
+        if (recent.isNotEmpty()) {
+            val historyText = recent.joinToString("\n") {
+                val locTag = it.locationName.ifBlank { it.locationId.take(8) }
+                "• ${it.name} (${bytes(it.size)}) · ${it.state} · $locTag · ${date(it.backedUp)}"
+            }
+            container.addView(label("\nRecent backup history\n$historyText", 13f))
+        }
     }
 
-    private fun chooseAlbums() {
-        val albums = media.distinctBy { it.albumKey }.sortedBy { it.album }
-        val enabled = BooleanArray(albums.size) { albumEnabled(albums[it].albumKey) }
-        AlertDialog.Builder(activity).setTitle("Automatic backup albums")
-            .setMultiChoiceItems(albums.map { it.album }.toTypedArray(), enabled) { _, which, checked -> enabled[which] = checked }
+    fun chooseAlbums() {
+        val grouped = media.groupBy { it.albumKey }.values.sortedBy { it.first().album }
+        if (grouped.isEmpty()) {
+            AlertDialog.Builder(activity).setTitle("Folder backup settings")
+                .setMessage("No accessible Android media folders found yet.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val labels = grouped.map { items ->
+            val first = items.first()
+            val backed = items.count { status(it) in setOf("backed_up", "backed_up_offline") }
+            val state = if (albumEnabled(first.albumKey)) "Included" else "Excluded"
+            "${first.album} ($state · ${items.size} items, $backed backed up)"
+        }.toTypedArray()
+        val enabled = BooleanArray(grouped.size) { albumEnabled(grouped[it].first().albumKey) }
+        AlertDialog.Builder(activity)
+            .setTitle("Folder backup settings")
+            .setMultiChoiceItems(labels, enabled) { _, which, checked -> enabled[which] = checked }
             .setPositiveButton("Save") { _, _ ->
-                albums.forEachIndexed { index, item -> setAlbumEnabled(item.albumKey, enabled[index]) }
+                grouped.forEachIndexed { index, items ->
+                    preferences.setAlbumEnabled(items.first().albumKey, enabled[index])
+                }
+                redraw()
                 onChanged?.invoke()
-            }.setNegativeButton("Cancel", null).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Info") { _, _ ->
+                AlertDialog.Builder(activity)
+                    .setTitle("About folder exclusions")
+                    .setMessage(
+                        "Checked folders are included in Backup Now, Backup Folder, and automatic backups.\n\n" +
+                            "Unchecking a folder excludes it from future backups without deleting any existing backups. " +
+                            "You can re-include a folder anytime.",
+                    )
+                    .setPositiveButton("OK", null).show()
+            }
+            .show()
     }
 
     private fun openLibrary() {
@@ -505,14 +948,28 @@ class BackupPanel(private val activity: Activity) {
         submit {
             val activeTarget = current?.let(engine::destination) ?: cachedDestination()
             val known = activeTarget?.let(store::records).orEmpty()
-            val local = engine.catalog.scan().mapNotNullTo(hashSetOf()) { item ->
+            val localMedia = engine.catalog.scan()
+            val localRemoteIds = localMedia.mapNotNullTo(hashSetOf()) { item ->
                 known[item.key]?.takeIf {
                     it.status in setOf("backed_up", "backed_up_offline") && it.signature == item.signature()
                 }?.remoteId
             }
-            val rows = store.allVerifiedManifest(serverId)
+            val localKeys = localMedia.mapTo(hashSetOf()) { it.key }
+            val localHashes = store.localHashesByKey()
+                .filterKeys { it in localKeys }
+                .values
+                .toSet()
+            val manifestRows = store.allLibraryManifest(serverId)
             val locMap = store.locations(serverId).associateBy { it.id }
-            ui { library.show(current, rows, locMap, local) }
+            val items = OfflineLibraryModel.build(
+                manifestEntries = manifestRows,
+                locations = locMap,
+                serverConnected = current != null,
+                localRemoteIds = localRemoteIds,
+                localHashesAndSizes = localHashes,
+                hasCachedThumbnail = thumbCache::exists,
+            )
+            ui { library.show(current, items) }
         }
     }
 
@@ -559,8 +1016,10 @@ class BackupPanel(private val activity: Activity) {
                         if (error.status in setOf(404, 409)) return@mapNotNull null
                         throw error
                     }
-                    local.takeIf { verified.getString("state") == "verified" && verified.getString("sha256") == hash &&
-                        verified.getLong("size") == local.size && engine.catalog.find(local.key)?.signature() == local.signature() }
+                    val ok = verified.getString("state") == "verified" && verified.getString("sha256") == hash &&
+                        verified.getLong("size") == local.size && engine.catalog.find(local.key)?.signature() == local.signature()
+                    if (ok) engine.cacheLocalThumbnail(local, hash)
+                    local.takeIf { ok }
                 }
             }
             ui {

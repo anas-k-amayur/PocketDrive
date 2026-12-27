@@ -97,6 +97,36 @@ class PocketDriveApiTest {
         }
     }
 
+    @Test
+    fun `sends explicit backup delete targets and parses mixed outcomes`() {
+        withServer { server, certificate ->
+            val r1 = "11111111-1111-4111-8111-111111111111"
+            val r2 = "22222222-2222-4222-8222-222222222222"
+            val locX = "33333333-3333-4333-8333-333333333333"
+            val locY = "44444444-4444-4444-8444-444444444444"
+            server.enqueue(json("""{
+                "deletedCount":1,"unavailableCount":1,"conflictCount":0,"notFoundCount":0,"failedCount":0,
+                "results":[
+                    {"replicaId":"$r1","assetId":"$r1","locationId":"$locX","status":"deleted","fileRemoved":true,"sharedFilePreserved":false,"alreadyAbsent":false,"remainingReplicaCount":0,"message":"Deleted"},
+                    {"replicaId":"$r2","assetId":"$r2","locationId":"$locY","status":"unavailable","fileRemoved":false,"sharedFilePreserved":false,"alreadyAbsent":false,"remainingReplicaCount":1,"message":"Offline"}
+                ]
+            }"""))
+            server.enqueue(json("""{"destinationId":"$locX","available":true,"nextRevision":5,"hasMore":false,"entries":[]}"""))
+            PocketDriveApi(server.url("/"), fingerprint(certificate), null, "b".repeat(64)).use { api ->
+                val res = api.deleteBackups(listOf(r1 to locX, r2 to locY))
+                assertEquals(1, res.getInt("deletedCount"))
+                assertEquals(1, res.getInt("unavailableCount"))
+                val m = api.manifest(after = 2, reconcile = true, locationId = locX)
+                assertEquals(5L, m.getLong("nextRevision"))
+            }
+            val delReq = server.takeRequest()
+            assertEquals("POST", delReq.method)
+            assertEquals("/api/v1/backup/delete", delReq.path)
+            val manReq = server.takeRequest()
+            assertEquals("/api/v1/backup/manifest?after=2&limit=30&reconcile=true&locationId=$locX", manReq.path)
+        }
+    }
+
     private fun withServer(test: (MockWebServer, HeldCertificate) -> Unit) {
         val certificate = HeldCertificate.Builder().commonName("pocketdrive-test.invalid").build()
         val key = HandshakeCertificates.Builder().heldCertificate(certificate).build()

@@ -371,7 +371,7 @@ internal sealed class UserFolders
     private static Dictionary<Guid, (long Total, long Available, long Offline, long Missing, long Bytes)> ComputeFolderAssetStats(
         SqliteConnection conn, IReadOnlyDictionary<Guid, LocationHealth> health)
     {
-        var assetStatus = new Dictionary<(Guid FolderId, Guid AssetId), (long Size, bool HasAvailable, bool HasOffline)>();
+        var assetStatus = new Dictionary<(Guid FolderId, Guid AssetId), (long Size, bool HasAvailable, bool HasOffline, bool HasNonDeleted)>();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT a.folder_id, a.asset_id, a.size, r.location_id, r.state
@@ -385,14 +385,20 @@ internal sealed class UserFolders
             var size = reader.GetInt64(2);
             assetStatus.TryGetValue(key, out var current);
             current.Size = size;
-            if (!reader.IsDBNull(3) && !reader.IsDBNull(4) && reader.GetString(4) == "verified")
+            if (!reader.IsDBNull(3) && !reader.IsDBNull(4))
             {
-                var locId = LocalDatabase.ReadGuid(reader, 3);
-                var locHealth = health.TryGetValue(locId, out var h) ? h : LocationHealth.Disconnected;
-                if (locHealth == LocationHealth.Available)
-                    current.HasAvailable = true;
-                else
-                    current.HasOffline = true;
+                var repState = reader.GetString(4);
+                if (repState is not ("deleted" or "deleting"))
+                    current.HasNonDeleted = true;
+                if (repState == "verified")
+                {
+                    var locId = LocalDatabase.ReadGuid(reader, 3);
+                    var locHealth = health.TryGetValue(locId, out var h) ? h : LocationHealth.Disconnected;
+                    if (locHealth == LocationHealth.Available)
+                        current.HasAvailable = true;
+                    else
+                        current.HasOffline = true;
+                }
             }
             assetStatus[key] = current;
         }
@@ -400,6 +406,8 @@ internal sealed class UserFolders
         var totals = new Dictionary<Guid, (long Total, long Available, long Offline, long Missing, long Bytes)>();
         foreach (var ((folderId, _), state) in assetStatus)
         {
+            if (!state.HasNonDeleted)
+                continue;
             totals.TryGetValue(folderId, out var t);
             t.Total++;
             t.Bytes += state.Size;

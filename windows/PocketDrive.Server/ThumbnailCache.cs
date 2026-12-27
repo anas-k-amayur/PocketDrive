@@ -47,6 +47,26 @@ internal sealed class ThumbnailCache
         return Formats.Any(format => File.Exists(PathFor(sha256, format.Extension)));
     }
 
+    public void Delete(string sha256)
+    {
+        if (!IsValidDigest(sha256))
+            return;
+        lock (sync)
+        {
+            foreach (var (ext, _) in Formats)
+            {
+                var path = PathFor(sha256, ext);
+                try
+                {
+                    if (File.Exists(path))
+                        File.Delete(path);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
     public string? Save(string sha256, BackupThumbnail thumbnail)
     {
         if (!IsValidDigest(sha256) || thumbnail.Bytes.Length is 0 or > 2 * 1024 * 1024)

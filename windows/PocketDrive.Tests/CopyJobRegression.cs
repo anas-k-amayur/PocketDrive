@@ -290,10 +290,10 @@ internal static class CopyJobRegression
 
             await using var server = await PhaseZeroServer.StartAsync(root, IPAddress.Loopback, 0);
             Check(server.QueryGallery(new GalleryQuery()).Summary.TotalAssets == 1,
-                "Schema v1->v2 upgrade must preserve existing media records.");
+                "Schema v1->v3 upgrade must preserve existing media records.");
             Check(server.GetCopySummary().Queued == 0, "Upgraded copy_jobs table must be queryable.");
 
-            Console.WriteLine("PASS: non-destructive SQLite schema v1 -> v2 upgrade preserves existing rows.");
+            Console.WriteLine("PASS: non-destructive SQLite schema v1 -> v3 upgrade preserves existing rows.");
         }
         finally
         {

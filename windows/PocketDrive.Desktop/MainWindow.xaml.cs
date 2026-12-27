@@ -97,6 +97,7 @@ public partial class MainWindow : Window
             return;
         _server.ThumbnailProvider = DesktopThumbnails.Create;
         _server.BackupFinished += OnBackupFinished;
+        _server.LibraryChanged += OnLibraryChanged;
         ChooseFolderButton.IsEnabled = true;
         ServerStatus.Text = $"{_server.ServerName} · Server running on port {_server.Port}";
         NavServerState.Text = $"Port {_server.Port} · Running";
@@ -508,6 +509,20 @@ public partial class MainWindow : Window
             }
         });
 
+    private void OnLibraryChanged() =>
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!_closing && _server is { } server)
+            {
+                if (_activeTab == "gallery")
+                    GalleryPage.RefreshAll();
+                FoldersPage.Refresh();
+                StoragePage.Refresh(refreshHealth: false);
+                if (_dashboardRefresh.IsCompleted)
+                    _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false);
+            }
+        });
+
     private void ShowCompletionNotification()
     {
         var summary = _completedSinceNotification == 1
@@ -610,6 +625,7 @@ public partial class MainWindow : Window
             {
                 StoragePage.Detach();
                 server.BackupFinished -= OnBackupFinished;
+                server.LibraryChanged -= OnLibraryChanged;
                 await server.DisposeAsync();
             }
         }

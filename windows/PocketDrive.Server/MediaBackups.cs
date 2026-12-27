@@ -21,7 +21,8 @@ internal sealed record MediaSource(string Key, string Name, string RelativePath,
 }
 
 internal sealed record MediaEntry(Guid Id, string Key, string Name, string RelativePath, string Album, string MimeType,
-    long CapturedAt, long ModifiedAt, long Size, string Sha256, long VerifiedAt, string State, long BackedUpAt);
+    long CapturedAt, long ModifiedAt, long Size, string Sha256, long VerifiedAt, string State, long BackedUpAt,
+    Guid? AssetId = null, Guid? LocationId = null, string? LocationName = null, Guid? FolderId = null, long? DeletedAt = null);
 
 [SupportedOSPlatform("windows")]
 internal sealed class MediaBackups
@@ -51,6 +52,7 @@ internal sealed class MediaBackups
             JOIN media_assets a ON a.asset_id = r.asset_id
             JOIN user_folders f ON f.folder_id = a.folder_id
             JOIN storage_locations l ON l.location_id = r.location_id
+            WHERE r.state NOT IN ('deleted', 'deleting')
             ORDER BY r.backed_up_at DESC
             LIMIT 10;
             """;
@@ -79,7 +81,7 @@ internal sealed class MediaBackups
             FROM media_replicas r
             JOIN media_assets a ON a.asset_id = r.asset_id
             JOIN storage_locations l ON l.location_id = r.location_id
-            WHERE a.folder_id = $folder
+            WHERE a.folder_id = $folder AND r.state NOT IN ('deleted', 'deleting')
             ORDER BY r.backed_up_at DESC
             LIMIT 50;
             """;
@@ -125,7 +127,7 @@ internal sealed class MediaBackups
                     SELECT r.state, r.backed_up_at
                     FROM media_replicas r
                     JOIN media_assets a ON a.asset_id = r.asset_id
-                    WHERE a.folder_id = $folder AND r.location_id = $loc;
+                    WHERE a.folder_id = $folder AND r.location_id = $loc AND r.state NOT IN ('deleted', 'deleting');
                     """;
                 cmd.Parameters.AddWithValue("$folder", folderId.ToString("D"));
                 cmd.Parameters.AddWithValue("$loc", storage.Id.ToString("D"));
@@ -183,7 +185,7 @@ internal sealed class MediaBackups
     }
 
     public async Task<IResult> Manifest(Guid folderId, long after, int limit, bool includeMissing, bool reconcile,
-        CancellationToken cancellationToken, Guid? locationIdFilter = null, bool includeOffline = false)
+        CancellationToken cancellationToken, Guid? locationIdFilter = null, bool includeOffline = false, bool includeDeleted = true)
     {
         if (after < 0 || limit is < 1 or > 1000)
             return Problem(400, "Use a nonnegative revision and a page size between 1 and 1000.");
@@ -196,11 +198,13 @@ internal sealed class MediaBackups
                 var list = new List<object>();
                 using var cmd = conn.CreateCommand();
                 var locClause = locationIdFilter is { } lid ? "AND r.location_id = $loc" : "";
-                var stateClause = includeMissing ? "" : "AND r.state = 'verified'";
+                var stateClause = includeMissing
+                    ? (includeDeleted ? "AND r.state <> 'deleting'" : "AND r.state NOT IN ('deleted', 'deleting')")
+                    : "AND r.state = 'verified'";
                 cmd.CommandText = $"""
                     SELECT r.replica_id, a.source_key, a.name, a.relative_path, a.album, a.mime_type,
                            a.captured_at, a.modified_at, a.size, a.sha256, r.verified_at, r.state, r.backed_up_at,
-                           r.revision, r.location_id, l.display_name, a.folder_id, a.asset_id
+                           r.revision, r.location_id, l.display_name, a.folder_id, a.asset_id, r.deleted_at
                     FROM media_replicas r
                     JOIN media_assets a ON a.asset_id = r.asset_id
                     JOIN storage_locations l ON l.location_id = r.location_id
@@ -243,7 +247,8 @@ internal sealed class MediaBackups
                         locationName = reader.GetString(15),
                         locationHealth = h.ToWire(),
                         folderId = LocalDatabase.ReadGuid(reader, 16),
-                        assetId = LocalDatabase.ReadGuid(reader, 17)
+                        assetId = LocalDatabase.ReadGuid(reader, 17),
+                        deletedAt = LocalDatabase.ReadNullableInt64(reader, 18)
                     });
                 }
                 return Results.Ok(new
@@ -280,13 +285,16 @@ internal sealed class MediaBackups
         {
             var page = new List<(MediaEntry Entry, long Revision)>();
             using var cmd = conn.CreateCommand();
-            var stateClause = includeMissing ? "" : "AND r.state = 'verified'";
+            var stateClause = includeMissing
+                ? (includeDeleted ? "AND r.state <> 'deleting'" : "AND r.state NOT IN ('deleted', 'deleting')")
+                : "AND r.state = 'verified'";
             cmd.CommandText = $"""
                 SELECT r.replica_id, a.source_key, a.name, a.relative_path, a.album, a.mime_type,
                        a.captured_at, a.modified_at, a.size, a.sha256, r.verified_at, r.state, r.backed_up_at,
-                       r.revision
+                       r.revision, a.asset_id, r.location_id, l.display_name, a.folder_id, r.deleted_at
                 FROM media_replicas r
                 JOIN media_assets a ON a.asset_id = r.asset_id
+                JOIN storage_locations l ON l.location_id = r.location_id
                 WHERE a.folder_id = $folder AND r.location_id = $loc AND r.revision > $after {stateClause}
                 ORDER BY r.revision ASC
                 LIMIT $take;
@@ -311,7 +319,12 @@ internal sealed class MediaBackups
                     reader.GetString(9),
                     reader.GetInt64(10),
                     reader.GetString(11),
-                    reader.GetInt64(12)), reader.GetInt64(13)));
+                    reader.GetInt64(12),
+                    LocalDatabase.ReadGuid(reader, 14),
+                    LocalDatabase.ReadGuid(reader, 15),
+                    reader.GetString(16),
+                    LocalDatabase.ReadGuid(reader, 17),
+                    LocalDatabase.ReadNullableInt64(reader, 18)), reader.GetInt64(13)));
             }
             var hasMore = page.Count > limit;
             var result = page.Take(limit).ToArray();
@@ -453,15 +466,17 @@ internal sealed class MediaBackups
 
         var inserted = db.Write((conn, tx) =>
         {
+            string? existingState = null;
             using (var existing = conn.CreateCommand())
             {
                 existing.Transaction = tx;
-                existing.CommandText = "SELECT COUNT(*) FROM media_replicas WHERE asset_id = $aid AND location_id = $loc;";
+                existing.CommandText = "SELECT state FROM media_replicas WHERE asset_id = $aid AND location_id = $loc;";
                 existing.Parameters.AddWithValue("$aid", assetId.ToString("D"));
                 existing.Parameters.AddWithValue("$loc", locationId.ToString("D"));
-                if (Convert.ToInt32(existing.ExecuteScalar()) > 0)
-                    return false;
+                existingState = existing.ExecuteScalar() as string;
             }
+            if (existingState is not null && existingState != "deleted")
+                return false;
 
             using (var info = conn.CreateCommand())
             {
@@ -483,11 +498,24 @@ internal sealed class MediaBackups
             var revision = LocalDatabase.NextRevision(conn, tx);
             using var repCmd = conn.CreateCommand();
             repCmd.Transaction = tx;
-            repCmd.CommandText = """
-                INSERT INTO media_replicas(replica_id, asset_id, location_id, file_path, write_stamp,
-                    state, backed_up_at, verified_at, revision, shared_from_replica_id)
-                VALUES ($rid, $aid, $loc, $path, $stamp, 'verified', $now, $now, $rev, $shared);
-                """;
+            if (existingState == "deleted")
+            {
+                repCmd.CommandText = """
+                    UPDATE media_replicas
+                    SET replica_id = $rid, file_path = $path, write_stamp = $stamp, state = 'verified',
+                        backed_up_at = $now, verified_at = $now, revision = $rev,
+                        shared_from_replica_id = $shared, deleted_at = NULL, previous_state = NULL
+                    WHERE asset_id = $aid AND location_id = $loc;
+                    """;
+            }
+            else
+            {
+                repCmd.CommandText = """
+                    INSERT INTO media_replicas(replica_id, asset_id, location_id, file_path, write_stamp,
+                        state, backed_up_at, verified_at, revision, shared_from_replica_id, deleted_at, previous_state)
+                    VALUES ($rid, $aid, $loc, $path, $stamp, 'verified', $now, $now, $rev, $shared, NULL, NULL);
+                    """;
+            }
             repCmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
             repCmd.Parameters.AddWithValue("$aid", assetId.ToString("D"));
             repCmd.Parameters.AddWithValue("$loc", locationId.ToString("D"));
@@ -540,6 +568,7 @@ internal sealed class MediaBackups
         string? chosenRoot = null;
         var sawUnavailable = false;
         var sawMismatch = false;
+        var sawMissing = false;
         foreach (var candidate in candidates.Where(c => c.State == "verified"))
         {
             var (locInfo, root) = candidate.LocationId == active.Storage.Id
@@ -555,7 +584,16 @@ internal sealed class MediaBackups
                 var path = ReadablePath(root, candidate.FilePath, candidate.Size, candidate.WriteStamp);
                 if (path is null)
                 {
-                    sawMismatch = true;
+                    var fullPath = StorageDestination.FilePath(root, candidate.FilePath);
+                    if (!File.Exists(fullPath) && StillMounted(candidate.LocationId, root))
+                    {
+                        UpdateReplicaState(candidate, stamp: null, verifiedNow: false);
+                        sawMissing = true;
+                    }
+                    else
+                    {
+                        sawMismatch = true;
+                    }
                     continue;
                 }
                 chosen = candidate;
@@ -582,6 +620,8 @@ internal sealed class MediaBackups
             return Problem(503, "The backup destination is unavailable.");
         if (sawMismatch)
             return Problem(409, "The backup file needs to be verified again.");
+        if (sawMissing)
+            return Problem(404, "The backup file is missing from the connected storage location.");
         return Problem(404, "Verified backup media was not found.");
     }
 
@@ -628,8 +668,9 @@ internal sealed class MediaBackups
             {
                 find.CommandText = """
                     SELECT a.asset_id FROM media_assets a
-                    LEFT JOIN media_replicas r ON r.asset_id = a.asset_id
+                    JOIN media_replicas r ON r.asset_id = a.asset_id
                     WHERE a.folder_id = $folder AND (a.asset_id = $id OR r.replica_id = $id)
+                      AND r.state NOT IN ('deleted', 'deleting')
                     LIMIT 1;
                     """;
                 find.Parameters.AddWithValue("$folder", folderId.ToString("D"));
@@ -701,7 +742,7 @@ internal sealed class MediaBackups
             }
             if (query.LocationId is { } lid)
             {
-                filters.Add("EXISTS (SELECT 1 FROM media_replicas rf WHERE rf.asset_id = a.asset_id AND rf.location_id = $lid)");
+                filters.Add("EXISTS (SELECT 1 FROM media_replicas rf WHERE rf.asset_id = a.asset_id AND rf.location_id = $lid AND rf.state NOT IN ('deleted', 'deleting'))");
                 cmd.Parameters.AddWithValue("$lid", lid.ToString("D"));
             }
 
@@ -749,6 +790,8 @@ internal sealed class MediaBackups
             foreach (var asset in rawAssets)
             {
                 var reps = replicaMap.TryGetValue(asset.AssetId, out var rlist) ? rlist : [];
+                if (reps.Count == 0)
+                    continue;
                 var computed = ComputeStatus(reps);
                 totalAssets++;
                 totalBytes += asset.Size;
@@ -829,6 +872,8 @@ internal sealed class MediaBackups
                 reader.GetInt64(14),
                 LocalDatabase.ReadNullableString(reader, 15));
             var reps = LoadReplicasForAssets([asset.AssetId], health);
+            if (reps.Count == 0)
+                return null;
             var primary = reps.FirstOrDefault(r => r.State == "verified" && r.LocationHealth == LocationHealth.Available)
                 ?? reps.FirstOrDefault(r => r.State == "verified")
                 ?? reps.FirstOrDefault();
@@ -859,7 +904,10 @@ internal sealed class MediaBackups
     {
         var list = new List<string>();
         using var cmd = conn.CreateCommand();
-        var filters = new List<string>();
+        var filters = new List<string>
+        {
+            "EXISTS (SELECT 1 FROM media_replicas r WHERE r.asset_id = media_assets.asset_id AND r.state NOT IN ('deleted', 'deleting'))"
+        };
         if (profileId is { } pid)
         {
             filters.Add("profile_id = $pid");
@@ -870,7 +918,7 @@ internal sealed class MediaBackups
             filters.Add("folder_id = $fid");
             cmd.Parameters.AddWithValue("$fid", fid.ToString("D"));
         }
-        var where = filters.Count == 0 ? "" : "WHERE " + string.Join(" AND ", filters);
+        var where = "WHERE " + string.Join(" AND ", filters);
         cmd.CommandText = $"SELECT DISTINCT album FROM media_assets {where} ORDER BY album COLLATE NOCASE ASC;";
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -951,7 +999,7 @@ internal sealed class MediaBackups
         CancellationToken cancellationToken)
     {
         var row = db.Read(conn => LoadSingleReplicaForVerify(conn, replicaId));
-        if (row is null)
+        if (row is null || row.State is "deleted" or "deleting")
             return (false, "Backup record not found.", null);
         var (info, root) = Destinations.ResolveLocation(row.LocationId);
         if (root is null || info?.Health != LocationHealth.Available)
@@ -1038,7 +1086,7 @@ internal sealed class MediaBackups
                            r.file_path, r.write_stamp, r.state, r.backed_up_at, r.verified_at, r.revision
                     FROM media_replicas r
                     JOIN media_assets a ON a.asset_id = r.asset_id
-                    WHERE a.folder_id = $folder AND r.location_id = $loc;
+                    WHERE a.folder_id = $folder AND r.location_id = $loc AND r.state NOT IN ('deleted', 'deleting');
                     """;
                 cmd.Parameters.AddWithValue("$folder", folderId.ToString("D"));
                 cmd.Parameters.AddWithValue("$loc", locationId.ToString("D"));
@@ -1098,7 +1146,7 @@ internal sealed class MediaBackups
                    r.file_path, r.write_stamp, r.state, r.backed_up_at, r.verified_at, r.revision
             FROM media_replicas r
             JOIN media_assets a ON a.asset_id = r.asset_id
-            WHERE r.replica_id = $id AND a.folder_id = $folder AND r.location_id = $loc;
+            WHERE r.replica_id = $id AND a.folder_id = $folder AND r.location_id = $loc AND r.state NOT IN ('deleted', 'deleting');
             """;
         cmd.Parameters.AddWithValue("$id", replicaId.ToString("D"));
         cmd.Parameters.AddWithValue("$folder", folderId.ToString("D"));
@@ -1139,7 +1187,7 @@ internal sealed class MediaBackups
                    r.file_path, r.write_stamp, r.state, r.backed_up_at, r.verified_at, r.revision
             FROM media_replicas r
             JOIN media_assets a ON a.asset_id = r.asset_id
-            WHERE a.folder_id = $folder AND (r.replica_id = $id OR r.asset_id = $id)
+            WHERE a.folder_id = $folder AND (r.replica_id = $id OR r.asset_id = $id) AND r.state NOT IN ('deleted', 'deleting')
             LIMIT 1;
             """;
         cmd.Parameters.AddWithValue("$folder", folderId.ToString("D"));
@@ -1240,7 +1288,7 @@ internal sealed class MediaBackups
                        r.file_path, r.state, r.backed_up_at, r.verified_at, r.shared_from_replica_id
                 FROM media_replicas r
                 JOIN storage_locations l ON l.location_id = r.location_id
-                WHERE r.asset_id IN ({placeholders})
+                WHERE r.asset_id IN ({placeholders}) AND r.state NOT IN ('deleted', 'deleting')
                 ORDER BY r.backed_up_at ASC;
                 """;
             using var reader = cmd.ExecuteReader();
@@ -1368,6 +1416,496 @@ internal sealed class MediaBackups
         reader.GetInt64(17));
 
     private static IResult Problem(int code, string message) => Results.Problem(statusCode: code, title: message);
+
+    public void RecoverInterruptedDeletes()
+    {
+        var stuck = db.Read(conn =>
+        {
+            var list = new List<(Guid ReplicaId, Guid AssetId, Guid LocationId, string FilePath, string? PreviousState, string Sha256)>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT r.replica_id, r.asset_id, r.location_id, r.file_path, r.previous_state, a.sha256
+                FROM media_replicas r
+                JOIN media_assets a ON a.asset_id = r.asset_id
+                WHERE r.state = 'deleting';
+                """;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add((
+                    LocalDatabase.ReadGuid(reader, 0),
+                    LocalDatabase.ReadGuid(reader, 1),
+                    LocalDatabase.ReadGuid(reader, 2),
+                    reader.GetString(3),
+                    LocalDatabase.ReadNullableString(reader, 4),
+                    reader.GetString(5)));
+            }
+            return list;
+        });
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var item in stuck)
+        {
+            var (info, root) = Destinations.ResolveLocation(item.LocationId);
+            if (root is null || info?.Health != LocationHealth.Available)
+                continue;
+            bool exists;
+            try
+            {
+                exists = File.Exists(StorageDestination.FilePath(root, item.FilePath));
+            }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+
+            var shaStillReferenced = db.Write((conn, tx) =>
+            {
+                var rev = LocalDatabase.NextRevision(conn, tx);
+                if (!exists)
+                {
+                    RepointSharedSiblings(conn, tx, item.LocationId, item.FilePath, item.ReplicaId);
+                    using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        UPDATE media_replicas
+                        SET state = 'deleted', deleted_at = $now, previous_state = NULL, revision = $rev
+                        WHERE replica_id = $rid AND state = 'deleting';
+                        """;
+                    cmd.Parameters.AddWithValue("$now", now);
+                    cmd.Parameters.AddWithValue("$rev", rev);
+                    cmd.Parameters.AddWithValue("$rid", item.ReplicaId.ToString("D"));
+                    cmd.ExecuteNonQuery();
+                    return HasNonDeletedReplicaForSha(conn, tx, item.Sha256);
+                }
+
+                var restored = item.PreviousState is "verified" or "missing" ? item.PreviousState : "missing";
+                using var revert = conn.CreateCommand();
+                revert.Transaction = tx;
+                revert.CommandText = """
+                    UPDATE media_replicas
+                    SET state = $state, previous_state = NULL, revision = $rev
+                    WHERE replica_id = $rid AND state = 'deleting';
+                    """;
+                revert.Parameters.AddWithValue("$state", restored);
+                revert.Parameters.AddWithValue("$rev", rev);
+                revert.Parameters.AddWithValue("$rid", item.ReplicaId.ToString("D"));
+                revert.ExecuteNonQuery();
+                return true;
+            });
+
+            if (!exists && !shaStillReferenced)
+                Thumbnails.Delete(item.Sha256);
+        }
+    }
+
+    public async Task<BackupDeleteResponse> DeleteReplicasAsync(Guid folderId, IReadOnlyList<BackupDeleteTarget> targets,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<BackupDeleteItemResult>(targets.Count);
+        int deleted = 0, unavailable = 0, conflict = 0, notFound = 0, failed = 0;
+        var seen = new HashSet<(Guid ReplicaId, Guid LocationId)>();
+
+        foreach (var target in targets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!seen.Add((target.ReplicaId, target.LocationId)))
+                continue;
+
+            var itemResult = await DeleteSingleReplicaAsync(folderId, target.ReplicaId, target.LocationId, cancellationToken);
+            results.Add(itemResult);
+            switch (itemResult.Status)
+            {
+                case "deleted":
+                case "already_deleted":
+                    deleted++;
+                    break;
+                case "unavailable":
+                    unavailable++;
+                    break;
+                case "conflict":
+                    conflict++;
+                    break;
+                case "not_found":
+                    notFound++;
+                    break;
+                default:
+                    failed++;
+                    break;
+            }
+        }
+
+        return new BackupDeleteResponse(deleted, unavailable, conflict, notFound, failed, results);
+    }
+
+    private async Task<BackupDeleteItemResult> DeleteSingleReplicaAsync(Guid folderId, Guid replicaId, Guid locationId,
+        CancellationToken cancellationToken)
+    {
+        await reconciliation.WaitAsync(cancellationToken);
+        var switchGate = Destinations.SwitchGate;
+        switchGate.EnterReadLock();
+        try
+        {
+            var lookup = db.Read(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT r.replica_id, r.asset_id, r.location_id, r.file_path, r.state, a.sha256, a.name, l.display_name
+                    FROM media_replicas r
+                    JOIN media_assets a ON a.asset_id = r.asset_id
+                    JOIN storage_locations l ON l.location_id = r.location_id
+                    WHERE r.replica_id = $rid AND r.location_id = $lid AND a.folder_id = $folder;
+                    """;
+                cmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
+                cmd.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+                cmd.Parameters.AddWithValue("$folder", folderId.ToString("D"));
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read())
+                    return null;
+                return new DeleteLookupRow(
+                    LocalDatabase.ReadGuid(reader, 0),
+                    LocalDatabase.ReadGuid(reader, 1),
+                    LocalDatabase.ReadGuid(reader, 2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.GetString(5),
+                    reader.GetString(6),
+                    reader.GetString(7));
+            });
+
+            if (lookup is null)
+            {
+                return new BackupDeleteItemResult(replicaId, null, locationId, "not_found",
+                    false, false, false, 0, "Backup copy was not found in this device folder.");
+            }
+
+            if (lookup.State == "deleted")
+            {
+                var remainingExisting = CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: replicaId);
+                return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "already_deleted",
+                    false, false, true, remainingExisting, $"Backup copy of {lookup.AssetName} was already deleted from {lookup.LocationName}.");
+            }
+
+            var (locInfo, root) = Destinations.ResolveLocation(locationId);
+            if (root is null || locInfo?.Health != LocationHealth.Available)
+            {
+                var label = locInfo?.Health.ToDisplayLabel().ToLowerInvariant() ?? "unavailable";
+                return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "unavailable",
+                    false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                    $"Backup storage '{lookup.LocationName}' is {label}. Connect the drive and try again.");
+            }
+
+            var hasActiveCopy = db.Read(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT COUNT(*) FROM copy_jobs
+                    WHERE asset_id = $aid
+                      AND (target_location_id = $lid OR source_location_id = $lid)
+                      AND state IN ('copying', 'verifying');
+                    """;
+                cmd.Parameters.AddWithValue("$aid", lookup.AssetId.ToString("D"));
+                cmd.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+                return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+            });
+            if (hasActiveCopy)
+            {
+                return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "conflict",
+                    false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                    $"A copy operation is currently using {lookup.AssetName} on {lookup.LocationName}. Wait for it to finish or cancel it first.");
+            }
+
+            var prevState = lookup.State == "deleting" ? "missing" : lookup.State;
+            var markedDeleting = db.Write((conn, tx) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE media_replicas
+                    SET state = 'deleting', previous_state = $prev
+                    WHERE replica_id = $rid AND state = $current;
+                    """;
+                cmd.Parameters.AddWithValue("$prev", prevState);
+                cmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
+                cmd.Parameters.AddWithValue("$current", lookup.State);
+                return cmd.ExecuteNonQuery() > 0;
+            });
+            if (!markedDeleting)
+            {
+                return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "conflict",
+                    false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                    $"Backup copy of {lookup.AssetName} changed concurrently. Refresh and try again.");
+            }
+
+            var sharedSiblingExists = db.Read(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT COUNT(*) FROM media_replicas
+                    WHERE location_id = $lid AND LOWER(file_path) = LOWER($path)
+                      AND replica_id <> $rid AND state NOT IN ('deleted', 'deleting');
+                    """;
+                cmd.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+                cmd.Parameters.AddWithValue("$path", lookup.FilePath);
+                cmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
+                return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+            });
+
+            var fileRemoved = false;
+            var alreadyAbsent = false;
+            if (!sharedSiblingExists)
+            {
+                string fullPath;
+                try
+                {
+                    fullPath = StorageDestination.FilePath(root, lookup.FilePath);
+                }
+                catch (IOException ex)
+                {
+                    RevertDeletingState(replicaId, prevState);
+                    return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "failed",
+                        false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                        $"Unsafe backup path prevented deletion: {ex.Message}");
+                }
+
+                if (!StillMounted(locationId, root))
+                {
+                    RevertDeletingState(replicaId, prevState);
+                    return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "unavailable",
+                        false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                        $"Backup storage '{lookup.LocationName}' disconnected before deletion.");
+                }
+
+                try
+                {
+                    if (File.Exists(fullPath))
+                    {
+                        File.Delete(fullPath);
+                        fileRemoved = true;
+                        PruneEmptyBackupDirectories(root, fullPath);
+                    }
+                    else
+                    {
+                        alreadyAbsent = true;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    RevertDeletingState(replicaId, prevState);
+                    return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "failed",
+                        false, false, false, CountRemainingNonDeletedReplicas(lookup.AssetId, excludeReplicaId: null),
+                        $"Could not delete {lookup.AssetName} from {lookup.LocationName}: {ex.Message}");
+                }
+            }
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var (pendingCopyIds, remainingReplicas, shaStillReferenced) = db.Write((conn, tx) =>
+            {
+                if (sharedSiblingExists)
+                    RepointSharedSiblings(conn, tx, locationId, lookup.FilePath, replicaId);
+
+                var rev = LocalDatabase.NextRevision(conn, tx);
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        UPDATE media_replicas
+                        SET state = 'deleted', deleted_at = $now, previous_state = NULL, revision = $rev
+                        WHERE replica_id = $rid;
+                        """;
+                    cmd.Parameters.AddWithValue("$now", now);
+                    cmd.Parameters.AddWithValue("$rev", rev);
+                    cmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
+                    cmd.ExecuteNonQuery();
+                }
+
+                var canceledJobs = new List<Guid>();
+                using (var findJobs = conn.CreateCommand())
+                {
+                    findJobs.Transaction = tx;
+                    findJobs.CommandText = """
+                        SELECT job_id FROM copy_jobs
+                        WHERE asset_id = $aid AND target_location_id = $lid
+                          AND state IN ('queued', 'paused', 'waiting_for_source', 'failed', 'complete');
+                        """;
+                    findJobs.Parameters.AddWithValue("$aid", lookup.AssetId.ToString("D"));
+                    findJobs.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+                    using var r = findJobs.ExecuteReader();
+                    while (r.Read())
+                        canceledJobs.Add(LocalDatabase.ReadGuid(r, 0));
+                }
+                if (canceledJobs.Count > 0)
+                {
+                    using var cancelCmd = conn.CreateCommand();
+                    cancelCmd.Transaction = tx;
+                    cancelCmd.CommandText = """
+                        UPDATE copy_jobs
+                        SET state = 'canceled', bytes_copied = 0, error = NULL,
+                            target_final_path = NULL, target_replica_id = NULL,
+                            skipped_duplicate = 0, updated_at = $now
+                        WHERE asset_id = $aid AND target_location_id = $lid
+                          AND state IN ('queued', 'paused', 'waiting_for_source', 'failed', 'complete');
+                        """;
+                    cancelCmd.Parameters.AddWithValue("$now", now);
+                    cancelCmd.Parameters.AddWithValue("$aid", lookup.AssetId.ToString("D"));
+                    cancelCmd.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+                    cancelCmd.ExecuteNonQuery();
+                }
+
+                using var rem = conn.CreateCommand();
+                rem.Transaction = tx;
+                rem.CommandText = """
+                    SELECT COUNT(*) FROM media_replicas
+                    WHERE asset_id = $aid AND state NOT IN ('deleted', 'deleting');
+                    """;
+                rem.Parameters.AddWithValue("$aid", lookup.AssetId.ToString("D"));
+                var remaining = Convert.ToInt32(rem.ExecuteScalar());
+
+                var shaReferenced = HasNonDeletedReplicaForSha(conn, tx, lookup.Sha256);
+                return (canceledJobs, remaining, shaReferenced);
+            });
+
+            foreach (var jobId in pendingCopyIds)
+            {
+                try
+                {
+                    var part = StorageDestination.FilePath(root, Path.Combine("PocketDrive", "Metadata", "Copies", jobId.ToString("N") + ".part"));
+                    if (File.Exists(part))
+                        File.Delete(part);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+
+            if (!shaStillReferenced)
+                Thumbnails.Delete(lookup.Sha256);
+
+            var message = sharedSiblingExists
+                ? $"Removed backup record for {lookup.AssetName} from {lookup.LocationName}. The physical file was kept because another backup shares it."
+                : alreadyAbsent
+                    ? $"Removed missing backup record for {lookup.AssetName} from {lookup.LocationName}."
+                    : $"Deleted backup copy of {lookup.AssetName} from {lookup.LocationName}.";
+
+            return new BackupDeleteItemResult(replicaId, lookup.AssetId, locationId, "deleted",
+                fileRemoved, sharedSiblingExists, alreadyAbsent, remainingReplicas, message);
+        }
+        finally
+        {
+            switchGate.ExitReadLock();
+            reconciliation.Release();
+        }
+    }
+
+    private void RevertDeletingState(Guid replicaId, string previousState)
+    {
+        db.Write((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE media_replicas
+                SET state = $prev, previous_state = NULL
+                WHERE replica_id = $rid AND state = 'deleting';
+                """;
+            cmd.Parameters.AddWithValue("$prev", previousState);
+            cmd.Parameters.AddWithValue("$rid", replicaId.ToString("D"));
+            cmd.ExecuteNonQuery();
+        });
+    }
+
+    private int CountRemainingNonDeletedReplicas(Guid assetId, Guid? excludeReplicaId) => db.Read(conn =>
+    {
+        using var cmd = conn.CreateCommand();
+        var exclude = excludeReplicaId is not null ? "AND replica_id <> $exclude" : "";
+        cmd.CommandText = $"""
+            SELECT COUNT(*) FROM media_replicas
+            WHERE asset_id = $aid AND state NOT IN ('deleted', 'deleting') {exclude};
+            """;
+        cmd.Parameters.AddWithValue("$aid", assetId.ToString("D"));
+        if (excludeReplicaId is { } ex)
+            cmd.Parameters.AddWithValue("$exclude", ex.ToString("D"));
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    });
+
+    private static bool HasNonDeletedReplicaForSha(SqliteConnection conn, SqliteTransaction tx, string sha256)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT COUNT(*) FROM media_replicas r
+            JOIN media_assets a ON a.asset_id = r.asset_id
+            WHERE a.sha256 = $sha AND r.state NOT IN ('deleted', 'deleting');
+            """;
+        cmd.Parameters.AddWithValue("$sha", sha256);
+        return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
+    }
+
+    private static void RepointSharedSiblings(SqliteConnection conn, SqliteTransaction tx, Guid locationId, string filePath, Guid deletedReplicaId)
+    {
+        Guid? survivingPrimary = null;
+        using (var find = conn.CreateCommand())
+        {
+            find.Transaction = tx;
+            find.CommandText = """
+                SELECT replica_id FROM media_replicas
+                WHERE location_id = $lid AND LOWER(file_path) = LOWER($path)
+                  AND replica_id <> $rid AND state NOT IN ('deleted', 'deleting')
+                ORDER BY backed_up_at ASC
+                LIMIT 1;
+                """;
+            find.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+            find.Parameters.AddWithValue("$path", filePath);
+            find.Parameters.AddWithValue("$rid", deletedReplicaId.ToString("D"));
+            if (find.ExecuteScalar() is string s)
+                survivingPrimary = Guid.Parse(s);
+        }
+        if (survivingPrimary is null)
+            return;
+
+        using (var promote = conn.CreateCommand())
+        {
+            promote.Transaction = tx;
+            promote.CommandText = """
+                UPDATE media_replicas SET shared_from_replica_id = NULL
+                WHERE replica_id = $primary AND shared_from_replica_id = $deleted;
+                """;
+            promote.Parameters.AddWithValue("$primary", survivingPrimary.Value.ToString("D"));
+            promote.Parameters.AddWithValue("$deleted", deletedReplicaId.ToString("D"));
+            promote.ExecuteNonQuery();
+        }
+        using (var repoint = conn.CreateCommand())
+        {
+            repoint.Transaction = tx;
+            repoint.CommandText = """
+                UPDATE media_replicas SET shared_from_replica_id = $primary
+                WHERE location_id = $lid AND shared_from_replica_id = $deleted AND replica_id <> $primary;
+                """;
+            repoint.Parameters.AddWithValue("$primary", survivingPrimary.Value.ToString("D"));
+            repoint.Parameters.AddWithValue("$lid", locationId.ToString("D"));
+            repoint.Parameters.AddWithValue("$deleted", deletedReplicaId.ToString("D"));
+            repoint.ExecuteNonQuery();
+        }
+    }
+
+    private static void PruneEmptyBackupDirectories(string root, string deletedFullPath)
+    {
+        var backupsBoundary = Path.GetFullPath(Path.Combine(root, "PocketDrive", "Backups"));
+        var dir = Path.GetDirectoryName(deletedFullPath);
+        while (dir is not null &&
+               dir.StartsWith(backupsBoundary + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (Directory.EnumerateFileSystemEntries(dir).Any())
+                    break;
+                Directory.Delete(dir);
+                dir = Path.GetDirectoryName(dir);
+            }
+            catch (IOException) { break; }
+            catch (UnauthorizedAccessException) { break; }
+        }
+    }
+
+    private sealed record DeleteLookupRow(Guid ReplicaId, Guid AssetId, Guid LocationId, string FilePath,
+        string State, string Sha256, string AssetName, string LocationName);
 
     private sealed record ReplicaCheckRow(Guid ReplicaId, string FilePath, long Size, string Sha256, long WriteStamp,
         string State, long Revision, Guid? SharedFromReplicaId);

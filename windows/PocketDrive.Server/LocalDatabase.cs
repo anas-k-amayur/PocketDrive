@@ -7,7 +7,7 @@ namespace PocketDrive.Server;
 [SupportedOSPlatform("windows")]
 internal sealed class LocalDatabase : IDisposable
 {
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
     private readonly object sync = new();
     private readonly SqliteConnection connection;
     private bool disposed;
@@ -233,10 +233,13 @@ internal sealed class LocalDatabase : IDisposable
                         verified_at INTEGER NOT NULL,
                         revision INTEGER NOT NULL,
                         shared_from_replica_id TEXT NULL,
+                        deleted_at INTEGER NULL,
+                        previous_state TEXT NULL,
                         UNIQUE(asset_id, location_id)
                     );
                     CREATE INDEX IF NOT EXISTS idx_replicas_loc_rev ON media_replicas(location_id, revision);
                     CREATE INDEX IF NOT EXISTS idx_replicas_loc_state ON media_replicas(location_id, state);
+                    CREATE INDEX IF NOT EXISTS idx_replicas_loc_state_rev ON media_replicas(location_id, state, revision);
                     CREATE INDEX IF NOT EXISTS idx_replicas_asset_state ON media_replicas(asset_id, state);
                     CREATE INDEX IF NOT EXISTS idx_replicas_loc_path ON media_replicas(location_id, file_path);
 
@@ -279,26 +282,41 @@ internal sealed class LocalDatabase : IDisposable
                     CREATE INDEX IF NOT EXISTS idx_copy_jobs_state ON copy_jobs(state, updated_at);
                     CREATE INDEX IF NOT EXISTS idx_copy_jobs_target ON copy_jobs(target_location_id, state);
 
-                    PRAGMA user_version = 2;
+                    PRAGMA user_version = 3;
                     """;
                 cmd.ExecuteNonQuery();
             }
-            else if (version == 1)
+            else
             {
-                // Non-destructive v1 -> v2 upgrade for resumable copy jobs and dedup transfer recovery.
-                cmd.CommandText = """
-                    ALTER TABLE transfer_jobs ADD COLUMN shared_from_replica_id TEXT NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN source_replica_id TEXT NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN target_final_path TEXT NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN target_replica_id TEXT NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN group_by_date INTEGER NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN batch_id TEXT NULL;
-                    ALTER TABLE copy_jobs ADD COLUMN skipped_duplicate INTEGER NOT NULL DEFAULT 0;
-                    CREATE INDEX IF NOT EXISTS idx_copy_jobs_state ON copy_jobs(state, updated_at);
-                    CREATE INDEX IF NOT EXISTS idx_copy_jobs_target ON copy_jobs(target_location_id, state);
-                    PRAGMA user_version = 2;
-                    """;
-                cmd.ExecuteNonQuery();
+                if (version == 1)
+                {
+                    // Non-destructive v1 -> v2 upgrade for resumable copy jobs and dedup transfer recovery.
+                    cmd.CommandText = """
+                        ALTER TABLE transfer_jobs ADD COLUMN shared_from_replica_id TEXT NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN source_replica_id TEXT NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN target_final_path TEXT NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN target_replica_id TEXT NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN group_by_date INTEGER NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN batch_id TEXT NULL;
+                        ALTER TABLE copy_jobs ADD COLUMN skipped_duplicate INTEGER NOT NULL DEFAULT 0;
+                        CREATE INDEX IF NOT EXISTS idx_copy_jobs_state ON copy_jobs(state, updated_at);
+                        CREATE INDEX IF NOT EXISTS idx_copy_jobs_target ON copy_jobs(target_location_id, state);
+                        PRAGMA user_version = 2;
+                        """;
+                    cmd.ExecuteNonQuery();
+                    version = 2;
+                }
+                if (version == 2)
+                {
+                    // Non-destructive v2 -> v3 upgrade for safe backup deletion tombstones and crash recovery.
+                    cmd.CommandText = """
+                        ALTER TABLE media_replicas ADD COLUMN deleted_at INTEGER NULL;
+                        ALTER TABLE media_replicas ADD COLUMN previous_state TEXT NULL;
+                        CREATE INDEX IF NOT EXISTS idx_replicas_loc_state_rev ON media_replicas(location_id, state, revision);
+                        PRAGMA user_version = 3;
+                        """;
+                    cmd.ExecuteNonQuery();
+                }
             }
             tx.Commit();
         }

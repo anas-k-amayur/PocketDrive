@@ -7,3 +7,5 @@ Send chunks in sequence using the status-provided chunk size, currently 4 MiB. T
 Complete the transfer after all chunks commit. Windows hashes the full staged media and finalizes it on the same volume only after the digest matches. Android updates its status only after a completed response or a verified manifest match. Immutable prior versions remain available in the media index. Original download and streaming support byte ranges. Backup destination health and file verification are available through the manifest and verification endpoints.
 
 See [OpenAPI](openapi.yaml) for endpoint and data definitions.
+
+Backup deletion uses explicit `(replicaId, locationId)` pairs via `POST /api/v1/backup/delete`, scoped strictly to the authenticated device's authorized folder. Disconnected or marker-mismatched drives return `unavailable` without changing records. Shared deduplicated files remain on disk until the last referencing replica is deleted. Deleted replicas emit `state: "deleted"` tombstones in `/api/v1/backup/manifest` so clients stay synchronized without deleting Android originals.

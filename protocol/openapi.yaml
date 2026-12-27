@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: PocketDrive
-  version: 0.2.0
-  description: Local gallery backup, media library and verified transfer API.
+  version: 0.4.0
+  description: Local gallery backup, media library, replica deletion and verified transfer API.
 servers:
   - url: https://{address}:{port}/api/v1
     variables:
@@ -256,6 +256,9 @@ paths:
         - name: reconcile
           in: query
           schema: { type: boolean, default: true }
+        - name: locationId
+          in: query
+          schema: { type: string, format: uuid }
       responses:
         '200': { $ref: '#/components/responses/Manifest' }
         default: { $ref: '#/components/responses/Problem' }
@@ -308,6 +311,21 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/MediaEntry' }
         default: { $ref: '#/components/responses/Problem' }
+  /backup/delete:
+    post:
+      description: Delete one or more explicit backup replicas in the authenticated device's authorized folder without affecting other replicas or Android originals. Preserves deduplicated physical files still referenced by another non-deleted replica.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupDeleteRequest' }
+      responses:
+        '200':
+          description: Per-target deletion outcome (partial failures and disconnected drives are reported explicitly).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackupDeleteResponse' }
+        default: { $ref: '#/components/responses/Problem' }
   /media:
     get:
       parameters:
@@ -320,6 +338,9 @@ paths:
           in: query
           schema: { type: string, format: uuid }
         - name: includeOffline
+          in: query
+          schema: { type: boolean, default: false }
+        - name: includeMissing
           in: query
           schema: { type: boolean, default: false }
       responses:
@@ -472,7 +493,52 @@ components:
             sha256: { $ref: '#/components/schemas/Sha256' }
             backedUpAt: { type: integer, description: Unix milliseconds }
             verifiedAt: { type: integer, description: Unix milliseconds }
-            state: { enum: [verified, missing] }
+            state: { enum: [verified, missing, deleted] }
+            assetId: { type: [string, 'null'], format: uuid }
+            locationId: { type: [string, 'null'], format: uuid }
+            locationName: { type: [string, 'null'] }
+            folderId: { type: [string, 'null'], format: uuid }
+            deletedAt: { type: [integer, 'null'], description: Unix milliseconds }
+    BackupDeleteTarget:
+      type: object
+      required: [replicaId, locationId]
+      properties:
+        replicaId: { type: string, format: uuid }
+        locationId: { type: string, format: uuid }
+    BackupDeleteRequest:
+      type: object
+      required: [targets]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items: { $ref: '#/components/schemas/BackupDeleteTarget' }
+    BackupDeleteItemResult:
+      type: object
+      required: [replicaId, locationId, status, fileRemoved, sharedFilePreserved, alreadyAbsent, remainingReplicaCount, message]
+      properties:
+        replicaId: { type: string, format: uuid }
+        assetId: { type: [string, 'null'], format: uuid }
+        locationId: { type: string, format: uuid }
+        status: { enum: [deleted, already_deleted, unavailable, conflict, not_found, failed] }
+        fileRemoved: { type: boolean }
+        sharedFilePreserved: { type: boolean }
+        alreadyAbsent: { type: boolean }
+        remainingReplicaCount: { type: integer, minimum: 0 }
+        message: { type: string }
+    BackupDeleteResponse:
+      type: object
+      required: [deletedCount, unavailableCount, conflictCount, notFoundCount, failedCount, results]
+      properties:
+        deletedCount: { type: integer, minimum: 0 }
+        unavailableCount: { type: integer, minimum: 0 }
+        conflictCount: { type: integer, minimum: 0 }
+        notFoundCount: { type: integer, minimum: 0 }
+        failedCount: { type: integer, minimum: 0 }
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/BackupDeleteItemResult' }
     Size:
       type: integer
       format: int64

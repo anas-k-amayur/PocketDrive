@@ -151,11 +151,34 @@ class PocketDriveApi(
     fun mediaLocations(id: String): JSONObject =
         json(request("media/${validateTransferId(id)}/locations"))
 
-    fun manifest(after: Long, reconcile: Boolean): JSONObject =
-        json(request("backup/manifest?after=$after&limit=30&reconcile=$reconcile"), reconcile)
+    fun manifest(after: Long, reconcile: Boolean, locationId: String? = null): JSONObject {
+        val locQuery = locationId?.takeIf { it.isNotBlank() }?.let { "&locationId=${validateTransferId(it)}" }.orEmpty()
+        return json(request("backup/manifest?after=$after&limit=30&reconcile=$reconcile$locQuery"), reconcile)
+    }
+
+    fun mediaList(
+        after: Long = 0,
+        limit: Int = 100,
+        includeOffline: Boolean = true,
+        includeMissing: Boolean = true,
+    ): JSONObject = json(
+        request("media?after=$after&limit=$limit&includeOffline=$includeOffline&includeMissing=$includeMissing"),
+    )
 
     fun verify(id: String, destination: String): JSONObject = json(request("backup/verify")
         .post(JSONObject().put("id", validateTransferId(id)).put("destinationId", destination).body()), true)
+
+    fun deleteBackups(targets: List<Pair<String, String>>): JSONObject {
+        val array = org.json.JSONArray()
+        for ((replicaId, locationId) in targets) {
+            array.put(
+                JSONObject()
+                    .put("replicaId", validateTransferId(replicaId))
+                    .put("locationId", validateTransferId(locationId)),
+            )
+        }
+        return json(request("backup/delete").post(JSONObject().put("targets", array).body()), true)
+    }
 
     fun pair(code: String, name: String): PairingResult {
         val body = JSONObject().put("code", code).put("deviceName", name)

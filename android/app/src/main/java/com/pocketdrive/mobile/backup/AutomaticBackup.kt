@@ -36,12 +36,19 @@ class AutomaticBackup(context: Context, parameters: WorkerParameters) : Worker(c
                 engine.reconcile(session, media)
                 val destination = engine.destination(session)
                 val records = store.records(destination)
-                engine.queue(destination, media.filter {
-                    preferences.albumEnabled(it.albumKey) && records[it.key]?.status != "failed"
-                }, automatic = true)
-                engine.uploadQueue(session, media,
-                    { isStopped || preferences.paused || !preferences.automatic || !chargingAllowed(applicationContext, preferences) },
-                    { preferences.albumEnabled(it.albumKey) }) { _, _ -> }
+                val candidates = media.map {
+                    BackupCandidate(it.key, it.albumKey, it.album, it.size, records[it.key]?.status ?: "not_backed_up")
+                }
+                val eligibleKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
+                engine.queue(destination, media.filter { it.key in eligibleKeys }, automatic = true)
+                engine.uploadQueue(
+                    session,
+                    media,
+                    paused = { isStopped || preferences.paused || !preferences.automatic || !chargingAllowed(applicationContext, preferences) },
+                    allowAutomatic = { preferences.albumEnabled(it.albumKey) },
+                    allowFolder = { preferences.albumEnabled(it.albumKey) },
+                    scopeFilter = { preferences.albumEnabled(it.albumKey) },
+                ) { _, _ -> }
             }
             Result.success()
         } catch (_: java.io.IOException) {

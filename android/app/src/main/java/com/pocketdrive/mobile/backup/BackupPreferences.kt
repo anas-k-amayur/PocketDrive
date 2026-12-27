@@ -22,6 +22,16 @@ class BackupPreferences(context: Context) {
         preferences.edit().putBoolean("album.$album", enabled).apply()
     }
 
+    fun excludedAlbums(knownAlbumKeys: Collection<String>): Set<String> =
+        knownAlbumKeys.filterTo(linkedSetOf()) { !albumEnabled(it) }
+
+    var pendingFolderBackup: String?
+        get() = preferences.getString("pending_folder_backup", null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) preferences.edit().remove("pending_folder_backup").apply()
+            else preferences.edit().putString("pending_folder_backup", value).apply()
+        }
+
     fun connection(server: String, name: String, storage: JSONObject) {
         preferences.edit().putString("server", server).putString("server_name", name)
             .putString("storage", storage.toString()).putLong("last_connection", System.currentTimeMillis()).apply()

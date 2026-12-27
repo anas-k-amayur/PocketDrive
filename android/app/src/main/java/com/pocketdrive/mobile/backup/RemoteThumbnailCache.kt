@@ -39,6 +39,16 @@ class RemoteThumbnailCache(context: Context, private val budgetBytes: Long = 100
 
     fun exists(sha256: String): Boolean = isValidHash(sha256) && fileFor(sha256).exists()
 
+    fun delete(sha256: String) {
+        if (!isValidHash(sha256)) return
+        synchronized(lock) {
+            runCatching {
+                val file = fileFor(sha256)
+                if (file.exists()) file.delete()
+            }
+        }
+    }
+
     private fun pruneIfNeeded() {
         val files = directory.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
         var total = files.sumOf { it.length() }

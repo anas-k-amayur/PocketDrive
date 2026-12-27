@@ -215,6 +215,27 @@ public sealed record BackupActivity(int ActiveTransfers, IReadOnlyList<BackupHis
 public sealed record BackupThumbnail(byte[] Bytes, string ContentType);
 public sealed record ThumbnailCacheStats(int FileCount, long TotalBytes);
 
+public sealed record BackupDeleteTarget(Guid ReplicaId, Guid LocationId);
+
+public sealed record BackupDeleteItemResult(
+    Guid ReplicaId,
+    Guid? AssetId,
+    Guid LocationId,
+    string Status,
+    bool FileRemoved,
+    bool SharedFilePreserved,
+    bool AlreadyAbsent,
+    int RemainingReplicaCount,
+    string Message);
+
+public sealed record BackupDeleteResponse(
+    int DeletedCount,
+    int UnavailableCount,
+    int ConflictCount,
+    int NotFoundCount,
+    int FailedCount,
+    IReadOnlyList<BackupDeleteItemResult> Results);
+
 public sealed record CopyPlanSummary(
     Guid SourceLocationId,
     string SourceLocationName,

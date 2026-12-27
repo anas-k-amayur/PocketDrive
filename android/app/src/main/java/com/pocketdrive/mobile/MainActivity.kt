@@ -39,6 +39,7 @@ import android.window.OnBackInvokedDispatcher
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.pocketdrive.mobile.gallery.FolderSelectionState
 import com.pocketdrive.mobile.gallery.GalleryColors
 import com.pocketdrive.mobile.gallery.GalleryGrid
 import com.pocketdrive.mobile.gallery.LocalMedia
@@ -72,6 +73,11 @@ class MainActivity : Activity() {
     private lateinit var gridAdapter: GalleryGrid
     private lateinit var gridLayout: GridLayoutManager
     private lateinit var selectionBar: LinearLayout
+    private lateinit var folderProgressBar: LinearLayout
+    private lateinit var folderTitleLabel: TextView
+    private lateinit var folderExcludedBadge: TextView
+    private lateinit var folderSelectButton: TextView
+    private lateinit var folderBackupButton: TextView
     private lateinit var permissionBar: LinearLayout
     private lateinit var filters: LinearLayout
     private lateinit var empty: TextView
@@ -94,7 +100,7 @@ class MainActivity : Activity() {
     private var album: Pair<String, String>? = null
     private var columns = 3
     private var destroyed = false
-    private val selected = linkedSetOf<String>()
+    private val selectionState = FolderSelectionState()
     private val preferences by lazy { getSharedPreferences("gallery_ui", MODE_PRIVATE) }
     private val scheduledScan = Runnable { scan() }
     private val refreshStatus = Runnable {
@@ -156,6 +162,9 @@ class MainActivity : Activity() {
             handler.removeCallbacks(refreshStatus)
             handler.postDelayed(refreshStatus, 160)
         }
+        panel.onMediaRestored = {
+            handler.post { if (!destroyed) scan() }
+        }
         panel.start()
         contentResolver.registerContentObserver(Uri.parse("content://${MediaStore.AUTHORITY}"), true, mediaObserver)
         if (!hasLibraryAccess() && !preferences.getBoolean("asked_media", false)) {
@@ -202,7 +211,7 @@ class MainActivity : Activity() {
                 readFailed = result.isFailure
                 library = result.getOrDefault(emptyList())
                 val keys = library.mapTo(hashSetOf()) { it.key }
-                selected.retainAll(keys)
+                selectionState.retainExisting(keys)
                 if (viewer?.mediaKey?.let { it !in keys } == true) closeViewer()
                 onLibraryChanged()
             }
@@ -217,7 +226,7 @@ class MainActivity : Activity() {
     }
 
     private fun showTab(next: Tab) {
-        if (tab != next) selected.clear()
+        if (tab != next) selectionState.resetForTabChange()
         tab = next
         albumAdapter = null
         body.removeAllViews()
@@ -238,23 +247,67 @@ class MainActivity : Activity() {
 
     private fun buildPhotos() {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        selectionState.onFolderChanged(album?.first)
+        folderTitleLabel = label("", 19, bold = true).apply { isAccessibilityHeading = true }
+        folderExcludedBadge = label("Excluded", 11, bold = true).apply {
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            setTextColor(0xFFFFFFFF.toInt())
+            background = rounded(0xFFA14F10.toInt(), dp(8))
+            visibility = View.GONE
+        }
+        folderSelectButton = action("Select") {
+            if (selectionState.isActive) selectionState.exitSelectionMode() else selectionState.enterSelectionMode()
+            refreshSelection()
+            gridAdapter.refreshBadges()
+        }
+        folderBackupButton = action("Back up folder", true) {
+            val activeAlbum = album ?: return@action
+            val folderItems = library.filter { it.albumKey == activeAlbum.first }
+            panel.backupFolder(activeAlbum.first, activeAlbum.second, folderItems)
+        }
         val galleryTitle = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(4), dp(12), 0)
-            addView(label(album?.second ?: "Photos", 20, bold = true).apply { isAccessibilityHeading = true },
-                LinearLayout.LayoutParams(0, -2, 1f))
-            if (album != null) addView(action("All photos") { album = null; showTab(Tab.PHOTOS) })
-            addView(action("Grid") { chooseDensity() }.apply { contentDescription = "Choose grid density" })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(folderTitleLabel)
+                addView(folderExcludedBadge, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (album != null) addView(action("All photos") {
+                album = null
+                selectionState.onFolderChanged(null)
+                showTab(Tab.PHOTOS)
+            }.apply { setPadding(dp(8), 0, dp(8), 0) })
+            addView(action("Grid") { chooseDensity() }.apply {
+                contentDescription = "Choose grid density"
+                setPadding(dp(8), 0, dp(8), 0)
+            })
         }
         page.addView(galleryTitle)
+        val folderActionsRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(2))
+            addView(folderSelectButton, LinearLayout.LayoutParams(-2, dp(40)).apply { setMargins(0, 0, dp(6), 0) })
+            if (album != null) {
+                addView(folderBackupButton, LinearLayout.LayoutParams(-2, dp(40)).apply { setMargins(0, 0, dp(6), 0) })
+            }
+        }
+        page.addView(folderActionsRow)
+        folderProgressBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            visibility = View.GONE
+        }
+        page.addView(folderProgressBar)
         permissionBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(12), 0)
         }
         page.addView(permissionBar)
         selectionBar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(12), dp(3))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(4))
         }
         page.addView(selectionBar)
         val scroller = HorizontalScrollView(this).apply {
@@ -266,8 +319,8 @@ class MainActivity : Activity() {
         scroller.addView(filters)
         page.addView(scroller)
         grid = RecyclerView(this).apply { clipToPadding = false; setPadding(dp(2), 0, dp(2), dp(4)) }
-        gridAdapter = GalleryGrid(this, colors, thumbnails, panel::status, selected::contains,
-            open = { if (selected.isEmpty()) showViewer(it) else toggleSelection(it) }, select = ::toggleSelection)
+        gridAdapter = GalleryGrid(this, colors, thumbnails, panel::status, selectionState::isSelected,
+            open = { if (!selectionState.isActive) showViewer(it) else toggleSelection(it) }, select = ::toggleSelection)
         gridLayout = GridLayoutManager(this, columns).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int) = if (gridAdapter.isHeading(position)) columns else 1
@@ -313,6 +366,25 @@ class MainActivity : Activity() {
     }
 
     private fun refreshPhotos() {
+        val activeAlbum = album
+        val totalInScope = if (activeAlbum == null) library.size else library.count { it.albumKey == activeAlbum.first }
+        if (::folderTitleLabel.isInitialized) {
+            folderTitleLabel.text = if (activeAlbum != null) "${activeAlbum.second} ($totalInScope)" else "Photos"
+            val isExcluded = activeAlbum != null && !panel.albumEnabled(activeAlbum.first)
+            folderExcludedBadge.visibility = if (isExcluded) View.VISIBLE else View.GONE
+            if (activeAlbum != null) {
+                folderBackupButton.text = if (panel.pendingFolderBackupKey() == activeAlbum.first) "Resume folder" else "Back up folder"
+            }
+        }
+        if (::folderProgressBar.isInitialized) {
+            val summary = panel.activeProgressSummary()
+            folderProgressBar.removeAllViews()
+            folderProgressBar.visibility = if (summary != null) View.VISIBLE else View.GONE
+            if (summary != null) {
+                folderProgressBar.addView(label(summary, 12, secondary = true), LinearLayout.LayoutParams(0, -2, 1f))
+                folderProgressBar.addView(action("Cancel") { panel.cancelBackup() })
+            }
+        }
         visible = if (album == null && filter == Filter.ALL) library else library.filter { media ->
             if (album?.first?.let { it != media.albumKey } == true) return@filter false
             when (filter) {
@@ -339,31 +411,82 @@ class MainActivity : Activity() {
     }
 
     private fun toggleSelection(item: LocalMedia) {
-        if (!selected.add(item.key)) selected.remove(item.key)
+        selectionState.toggle(item.key)
         refreshSelection()
         gridAdapter.refreshBadges()
     }
 
     private fun refreshSelection() {
         updateBackGesture()
+        if (::folderSelectButton.isInitialized) {
+            folderSelectButton.text = if (selectionState.isActive) "Done" else "Select"
+        }
         selectionBar.removeAllViews()
-        selectionBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
-        if (selected.isEmpty()) return
-        selectionBar.addView(label("${selected.size} selected", 15, bold = true),
-            LinearLayout.LayoutParams(0, -2, 1f))
-        selectionBar.addView(action("Back Up", true) {
-            panel.backup(selected.toList())
-            clearSelection()
-        }.apply {
-            isEnabled = panel.canBackup()
-            if (!isEnabled) alpha = 0.45f
-        })
-        selectionBar.addView(action("Share") { share(library.filter { it.key in selected }); clearSelection() })
-        selectionBar.addView(action("Clear") { clearSelection() })
+        selectionBar.visibility = if (selectionState.isActive) View.VISIBLE else View.GONE
+        if (!selectionState.isActive) return
+
+        val selectedItems = library.filter { selectionState.isSelected(it.key) }
+        val topRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                label(selectionState.countLabel(visible.size, inFolder = album != null), 14, bold = true),
+                LinearLayout.LayoutParams(0, -2, 1f),
+            )
+            addView(action("Select All") {
+                selectionState.selectAll(visible.map { it.key })
+                refreshSelection()
+                gridAdapter.refreshBadges()
+            }.apply {
+                isEnabled = visible.isNotEmpty()
+                if (!isEnabled) alpha = 0.45f
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+            addView(action("Deselect All") {
+                selectionState.deselectAll()
+                refreshSelection()
+                gridAdapter.refreshBadges()
+            }.apply {
+                isEnabled = selectionState.hasSelection
+                if (!isEnabled) alpha = 0.45f
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+        }
+        val hasBackedUpSelected = selectedItems.any { panel.canDeleteBackup(it) }
+        val actionRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+            addView(action("Back Up", true) {
+                panel.backupSelected(selectedItems) { clearSelection() }
+            }.apply {
+                isEnabled = selectionState.hasSelection && panel.canBackup()
+                if (!isEnabled) alpha = 0.45f
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+            addView(action("Delete Backup") {
+                panel.requestDeleteBackups(selectedItems) { clearSelection() }
+            }.apply {
+                isEnabled = hasBackedUpSelected
+                if (!isEnabled) alpha = 0.45f
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+            addView(action("Share") {
+                share(selectedItems)
+                clearSelection()
+            }.apply {
+                isEnabled = selectionState.hasSelection
+                if (!isEnabled) alpha = 0.45f
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+            addView(action("Done") { clearSelection() }.apply {
+                setPadding(dp(8), 0, dp(8), 0)
+            })
+        }
+        selectionBar.addView(topRow)
+        selectionBar.addView(actionRow)
     }
 
     private fun clearSelection() {
-        selected.clear()
+        selectionState.exitSelectionMode()
         refreshSelection()
         gridAdapter.refreshBadges()
     }
@@ -449,7 +572,7 @@ class MainActivity : Activity() {
         private val name = label("", 16, bold = true)
         private val counts = label("", 13, secondary = true)
         private val auto = Switch(this@MainActivity).apply {
-            text = "Auto"
+            text = "Included"
             setTextColor(colors.secondary)
         }
 
@@ -470,15 +593,27 @@ class MainActivity : Activity() {
 
         fun bind(items: List<LocalMedia>) {
             val item = items.first()
-            name.text = item.album
+            val included = panel.albumEnabled(item.albumKey)
+            name.text = if (included) item.album else "${item.album} (Excluded)"
+            row.alpha = if (included) 1f else 0.72f
             val backed = items.count { panel.status(it) in setOf("backed_up", "backed_up_offline") }
-            counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending"
+            val stateNote = if (included) "Included in backup" else "Excluded from backup"
+            counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending\n$stateNote"
             auto.setOnCheckedChangeListener(null)
-            auto.isChecked = panel.albumEnabled(item.albumKey)
-            auto.contentDescription = "Automatic backup for ${item.album}"
-            auto.setOnCheckedChangeListener { _, active -> panel.setAlbumEnabled(item.albumKey, active) }
+            auto.isChecked = included
+            auto.text = if (included) "Included" else "Excluded"
+            auto.contentDescription = "Include ${item.album} in backup"
+            auto.setOnCheckedChangeListener { _, active ->
+                panel.setAlbumEnabled(item.albumKey, active)
+                auto.text = if (active) "Included" else "Excluded"
+                name.text = if (active) item.album else "${item.album} (Excluded)"
+                row.alpha = if (active) 1f else 0.72f
+                counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending\n" +
+                    if (active) "Included in backup" else "Excluded from backup"
+            }
             row.setOnClickListener {
                 album = item.albumKey to item.album
+                selectionState.onFolderChanged(item.albumKey)
                 filter = Filter.ALL
                 showTab(Tab.PHOTOS)
             }
@@ -519,8 +654,20 @@ class MainActivity : Activity() {
     private fun showViewer(item: LocalMedia) {
         val index = visible.indexOfFirst { it.key == item.key }
         if (index < 0) return
-        val opened = MediaViewer(this, visible, index, panel::status, panel::backupDetails, panel::canBackup,
-            { panel.backup(listOf(it.key)) }, { share(listOf(it)) }, ::deleteLocal, ::closeViewer)
+        val opened = MediaViewer(
+            activity = this,
+            media = visible,
+            startAt = index,
+            status = panel::status,
+            details = panel::backupDetails,
+            canBackup = panel::canBackup,
+            canDeleteBackup = panel::canDeleteBackup,
+            backup = { panel.backup(listOf(it.key)) },
+            deleteBackup = { panel.requestDeleteBackups(listOf(it)) },
+            share = { share(listOf(it)) },
+            deleteLocal = ::deleteLocal,
+            exit = ::closeViewer,
+        )
         viewer = opened
         main.visibility = View.GONE
         shell.addView(opened.view, FrameLayout.LayoutParams(-1, -1))
@@ -668,7 +815,7 @@ class MainActivity : Activity() {
     }
 
     private fun hasGalleryBack(): Boolean =
-        viewer != null || selected.isNotEmpty() || album != null || tab != Tab.PHOTOS
+        viewer != null || selectionState.isActive || album != null || tab != Tab.PHOTOS
 
     private fun updateBackGesture() {
         if (Build.VERSION.SDK_INT < 33) return
@@ -688,9 +835,17 @@ class MainActivity : Activity() {
     private fun galleryBack() {
         when {
             viewer != null -> closeViewer()
-            tab == Tab.PHOTOS && selected.isNotEmpty() -> clearSelection()
-            tab == Tab.PHOTOS && album != null -> { album = null; showTab(Tab.ALBUMS) }
-            tab != Tab.PHOTOS -> { album = null; showTab(Tab.PHOTOS) }
+            tab == Tab.PHOTOS && selectionState.isActive -> clearSelection()
+            tab == Tab.PHOTOS && album != null -> {
+                album = null
+                selectionState.onFolderChanged(null)
+                showTab(Tab.ALBUMS)
+            }
+            tab != Tab.PHOTOS -> {
+                album = null
+                selectionState.onFolderChanged(null)
+                showTab(Tab.PHOTOS)
+            }
         }
     }
 

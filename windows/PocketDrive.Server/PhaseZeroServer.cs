@@ -124,6 +124,10 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     public string? GetLiveFilePath(Guid replicaId) => media.GetLiveFilePath(replicaId);
     public Task<(bool Ok, string Message, ReplicaInfo? Updated)> VerifyReplicaNowAsync(Guid replicaId, CancellationToken cancellationToken = default) =>
         media.VerifyReplicaNowAsync(replicaId, cancellationToken);
+    public Task<BackupDeleteResponse> DeleteReplicasForFolderAsync(Guid folderId, IReadOnlyList<BackupDeleteTarget> targets,
+        CancellationToken cancellationToken = default) =>
+        media.DeleteReplicasAsync(folderId, targets, cancellationToken);
+    public event Action? LibraryChanged;
     public ThumbnailCacheStats GetThumbnailCacheStats() => thumbnails.GetStats();
     public void ClearThumbnailCache() => thumbnails.Clear();
 
@@ -244,6 +248,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             var app = builder.Build();
             server = new PhaseZeroServer(app, localState, database, destinations, folders, thumbnails,
                 paired, identity, serverIdentity.Id, listenAddress, migrationReport);
+            server.media.RecoverInterruptedDeletes();
             server.MapEndpoints();
             await app.StartAsync(cancellationToken);
             server.Port = new Uri(app.Urls.Single()).Port;
@@ -444,9 +449,9 @@ public sealed class PhaseZeroServer : IAsyncDisposable
 
         trusted.MapGet("/backup/status", (HttpContext context) => media.Status(Auth(context).ActiveFolderId));
         trusted.MapGet("/backup/history", (HttpContext context) => media.History(Auth(context).ActiveFolderId));
-        trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile) =>
+        trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile, Guid? locationId) =>
             media.Manifest(Auth(context).ActiveFolderId, after ?? 0, limit ?? 250, includeMissing: true,
-                reconcile ?? true, context.RequestAborted));
+                reconcile ?? true, context.RequestAborted, locationIdFilter: locationId));
         trusted.MapPost("/backup/verify", async (HttpContext context) =>
         {
             LimitJsonBody(context);
@@ -455,21 +460,35 @@ public sealed class PhaseZeroServer : IAsyncDisposable
                 ? Results.Problem(statusCode: 400, title: "Specify the file and destination identifiers.")
                 : await media.Verify(Auth(context).ActiveFolderId, request.Id, request.DestinationId, context.RequestAborted);
         });
-        trusted.MapGet("/media", async (HttpContext context, long? after, int? limit, Guid? folderId, Guid? locationId, bool? includeOffline) =>
+        trusted.MapPost("/backup/delete", async (HttpContext context) =>
+        {
+            LimitJsonBody(context, 64 * 1024);
+            var request = await context.Request.ReadFromJsonAsync<DeleteBackupsRequest>(context.RequestAborted);
+            if (request?.Targets is not { Count: > 0 and <= 200 } targets ||
+                targets.Any(t => t.ReplicaId == Guid.Empty || t.LocationId == Guid.Empty))
+                return Results.Problem(statusCode: 400, title: "Specify between 1 and 200 valid backup replica and location identifiers.");
+            var response = await media.DeleteReplicasAsync(Auth(context).ActiveFolderId, targets, context.RequestAborted);
+            if (response.DeletedCount > 0)
+                LibraryChanged?.Invoke();
+            return Results.Ok(response);
+        });
+        trusted.MapGet("/media", async (HttpContext context, long? after, int? limit, Guid? folderId, Guid? locationId, bool? includeOffline, bool? includeMissing) =>
         {
             var auth = Auth(context);
             if (folderId is { } requestedFolder && requestedFolder != auth.ActiveFolderId)
                 return Results.Problem(statusCode: 403, title: "Access to this folder is not authorized for this device.");
             var offline = includeOffline ?? false;
+            var missing = includeMissing ?? false;
             return await media.Manifest(
                 auth.ActiveFolderId,
                 after ?? 0,
                 limit ?? 250,
-                includeMissing: false,
+                includeMissing: missing,
                 reconcile: !offline && (!after.HasValue || after == 0),
                 context.RequestAborted,
                 locationIdFilter: locationId,
-                includeOffline: offline);
+                includeOffline: offline,
+                includeDeleted: false);
         });
         trusted.MapGet("/media/{id:guid}/locations", (Guid id, HttpContext context) =>
             media.AssetLocations(Auth(context).ActiveFolderId, id));
@@ -539,4 +558,5 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     private sealed record Echo(string? Message);
     private sealed record TransferRequest(long? Size, string? Sha256, MediaSource? Media);
     private sealed record VerifyRequest(Guid Id, Guid DestinationId);
+    private sealed record DeleteBackupsRequest(IReadOnlyList<BackupDeleteTarget>? Targets);
 }

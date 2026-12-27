@@ -6,7 +6,7 @@ PocketDrive is an Android photo and video gallery with private backup to a Windo
 2. Open PocketDrive on Android and grant access to the media you want to see. Scan the desktop QR code.
 3. Select media in Photos or open Backup to start a backup. Automatic backup is off by default and can be enabled in Settings.
 
-Windows stores original files under the selected folder in `PocketDrive/Backups`. The destination can organize future backups by device and album, with optional year and month folders. Android displays offline backup indicators using its local index. Use Backup Library to view or restore saved media. Free Up Space requests Android confirmation only after verifying the server copies.
+Windows stores original files under the selected folder in `PocketDrive/Backups`. The destination can organize future backups by device and album, with optional year and month folders. Android displays offline backup indicators using its local index, supports folder inclusion/exclusion across **Backup Now**, **Backup Folder**, and automatic backup, and offers **Select All** / **Deselect All** multi-selection inside each folder view. Use **Offline Backup Library** to browse cached thumbnails, see disconnected vs. missing warnings, restore saved media with **Download to Mobile**, or explicitly delete Windows backup copies without deleting Android originals. Free Up Space requests Android confirmation only after verifying the server copies.
 
 Build the apps with `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Phase0.ps1`. See [build prerequisites](docs/BUILD.md), the [roadmap](docs/DEVELOPMENT_ROADMAP.md) and the [test procedure](docs/TESTING.md).
 

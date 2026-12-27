@@ -34,9 +34,11 @@ internal class MediaViewer(
     private val status: (LocalMedia) -> String,
     private val details: (String) -> String,
     private val canBackup: () -> Boolean,
+    private val canDeleteBackup: (LocalMedia) -> Boolean,
     private val backup: (LocalMedia) -> Unit,
+    private val deleteBackup: (LocalMedia) -> Unit,
     private val share: (LocalMedia) -> Unit,
-    private val delete: (LocalMedia) -> Unit,
+    private val deleteLocal: (LocalMedia) -> Unit,
     private val exit: () -> Unit,
 ) : Closeable {
     private val worker = Executors.newSingleThreadExecutor()
@@ -58,6 +60,7 @@ internal class MediaViewer(
     private val current: LocalMedia get() = media[index]
     val mediaKey: String get() = current.key
     private val backupAction = button("Back Up") { backup(current) }
+    private val deleteBackupAction = button("Del. Backup") { deleteBackup(current) }
 
     val view = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
@@ -78,9 +81,10 @@ internal class MediaViewer(
         addView(information)
         addView(LinearLayout(activity).apply {
             addView(backupAction, LinearLayout.LayoutParams(0, activity.dp(50), 1f))
+            addView(deleteBackupAction, LinearLayout.LayoutParams(0, activity.dp(50), 1f))
             addAction("Share") { share(current) }
             addAction("Info") { infoOpen = !infoOpen; updateDetails() }
-            addAction("Delete copy") { delete(current) }
+            addAction("Del. Phone") { deleteLocal(current) }
         })
     }
 
@@ -94,6 +98,9 @@ internal class MediaViewer(
         subtitle.text = listOfNotNull(date, state).joinToString(" · ")
         backupAction.isEnabled = canBackup()
         backupAction.alpha = if (backupAction.isEnabled) 1f else 0.45f
+        deleteBackupAction.isEnabled = canDeleteBackup(item)
+        deleteBackupAction.alpha = if (deleteBackupAction.isEnabled) 1f else 0.45f
+        deleteBackupAction.contentDescription = "Delete Windows backup copy only"
         information.visibility = if (infoOpen) View.VISIBLE else View.GONE
         information.text = listOfNotNull(
             date?.let { "Captured  $it" },

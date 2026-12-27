@@ -153,6 +153,57 @@ object BackupStatusRollup {
     }
 }
 
+data class BackupDeleteItemOutcome(
+    val replicaId: String,
+    val assetId: String?,
+    val locationId: String,
+    val status: String,
+    val fileRemoved: Boolean,
+    val sharedFilePreserved: Boolean,
+    val alreadyAbsent: Boolean,
+    val remainingReplicaCount: Int,
+    val message: String,
+) {
+    val succeeded: Boolean get() = status == "deleted" || status == "already_deleted"
+}
+
+data class BackupDeleteResult(
+    val deletedCount: Int,
+    val unavailableCount: Int,
+    val conflictCount: Int,
+    val notFoundCount: Int,
+    val failedCount: Int,
+    val results: List<BackupDeleteItemOutcome>,
+) {
+    companion object {
+        fun from(json: JSONObject): BackupDeleteResult {
+            val arr = json.optJSONArray("results") ?: org.json.JSONArray()
+            val items = List(arr.length()) { index ->
+                val obj = arr.getJSONObject(index)
+                BackupDeleteItemOutcome(
+                    replicaId = obj.getString("replicaId"),
+                    assetId = obj.nullableString("assetId"),
+                    locationId = obj.getString("locationId"),
+                    status = obj.optString("status", "failed"),
+                    fileRemoved = obj.optBoolean("fileRemoved", false),
+                    sharedFilePreserved = obj.optBoolean("sharedFilePreserved", false),
+                    alreadyAbsent = obj.optBoolean("alreadyAbsent", false),
+                    remainingReplicaCount = obj.optInt("remainingReplicaCount", 0),
+                    message = obj.optString("message", ""),
+                )
+            }
+            return BackupDeleteResult(
+                deletedCount = json.optInt("deletedCount", items.count { it.succeeded }),
+                unavailableCount = json.optInt("unavailableCount", items.count { it.status == "unavailable" }),
+                conflictCount = json.optInt("conflictCount", items.count { it.status == "conflict" }),
+                notFoundCount = json.optInt("notFoundCount", items.count { it.status == "not_found" }),
+                failedCount = json.optInt("failedCount", items.count { it.status == "failed" }),
+                results = items,
+            )
+        }
+    }
+}
+
 private fun JSONObject.nullableString(key: String): String? =
     if (has(key) && !isNull(key)) optString(key).takeIf { it.isNotBlank() } else null
 

@@ -5,4 +5,5 @@
 - Windows thumbnail generation depends on installed codecs. An original can remain available for download even when a preview is unavailable.
 - The destination filesystem and available disk space determine the maximum media size. Legacy diagnostic transfers are capped at 16 GiB.
 - Android schedules background backup opportunistically. Batch Free Up Space is available on Android 11 and newer, with a maximum of 500 candidates per verification pass.
+- Batch backup deletion accepts up to 200 explicit `(replicaId, locationId)` targets per request and requires each target drive to be connected and marker-verified.
 - Physical network, removable-drive, Android gallery performance and device-specific background behavior remain unverified.

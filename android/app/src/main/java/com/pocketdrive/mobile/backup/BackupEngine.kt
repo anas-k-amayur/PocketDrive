@@ -18,7 +18,11 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
 
-class BackupEngine(private val context: Context, val store: BackupStore) {
+class BackupEngine(
+    private val context: Context,
+    val store: BackupStore,
+    private val thumbCache: RemoteThumbnailCache = RemoteThumbnailCache(context),
+) {
     val catalog = MediaCatalog(context)
 
     fun destination(session: ConnectedServer) = Destination(session.trusted.id, session.storage.getString("id"))
@@ -40,22 +44,18 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
             syncFolders(api, serverId)
 
             if (activeAvailable && activeDestId.isNotBlank()) {
-                val target = Destination(serverId, activeDestId)
-                var revision = store.revision(target)
-                var reconcile = true
-                do {
-                    val page = api.manifest(revision, reconcile)
-                    if (page.getString("destinationId") != target.id || !page.getBoolean("available")) break
-                    val entries = page.getJSONArray("entries")
-                    val next = page.getLong("nextRevision")
-                    val more = page.getBoolean("hasMore")
-                    if (next < revision || more && next == revision) throw IOException("Invalid Windows manifest cursor.")
-                    store.merge(target, List(entries.length()) {
-                        RemoteMedia.from(entries.getJSONObject(it), defaultLocationId = target.id)
-                    }, next)
-                    revision = next
-                    reconcile = false
-                } while (more)
+                syncLocationManifest(api, serverId, activeDestId, explicitLocationParam = false)
+            }
+            // Also pull incremental updates (including deletion tombstones) for other mounted drives.
+            for (loc in store.locations(serverId)) {
+                if (loc.id != activeDestId && loc.available) {
+                    runCatching {
+                        syncLocationManifest(api, serverId, loc.id, explicitLocationParam = true)
+                    }.onFailure { error ->
+                        if (error is ApiFailure && error.status == 404) return@onFailure
+                        if (error !is IOException) throw error
+                    }
+                }
             }
         }
 
@@ -65,6 +65,7 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
         val allLocations = store.locations(serverId)
         val locAvailability = allLocations.associate { it.id to it.available }
         val allReplicas = store.allReplicas(serverId)
+        val deletedReplicaIds = allReplicas.filter { it.state == "deleted" }.mapTo(hashSetOf()) { it.replicaId }
         val replicasByHash = allReplicas.groupBy { it.sha256 }
         val knownSizes = allReplicas.filter { it.state == "verified" }.mapTo(hashSetOf()) { it.size }
         val activeManifest = store.manifest(target)
@@ -133,10 +134,43 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
                     .copy(backedAt = previous?.backedAt ?: 0L)
                 "modified" -> pending(item, "modified", hash)
                     .copy(backedAt = previous?.backedAt ?: 0L)
-                else -> if (previous != null) pending(item, "not_backed_up", hash).copy(backedAt = previous.backedAt) else continue
+                else -> if (previous != null) {
+                    val wasDeleted = previous.remoteId != null && previous.remoteId in deletedReplicaIds
+                    pending(item, "not_backed_up", hash).copy(backedAt = if (wasDeleted) 0L else previous.backedAt)
+                } else continue
             }
             if (row != previous) store.save(target, row)
         }
+    }
+
+    private fun syncLocationManifest(
+        api: com.pocketdrive.mobile.transport.PocketDriveApi,
+        serverId: String,
+        locationId: String,
+        explicitLocationParam: Boolean,
+    ) {
+        val target = Destination(serverId, locationId)
+        var revision = store.revision(target)
+        var reconcile = true
+        do {
+            val page = api.manifest(revision, reconcile, if (explicitLocationParam) locationId else null)
+            if (page.getString("destinationId") != target.id || !page.getBoolean("available")) break
+            val entries = page.getJSONArray("entries")
+            val next = page.getLong("nextRevision")
+            val more = page.getBoolean("hasMore")
+            if (next < revision || more && next == revision) throw IOException("Invalid Windows manifest cursor.")
+            val parsed = List(entries.length()) {
+                RemoteMedia.from(entries.getJSONObject(it), defaultLocationId = target.id)
+            }
+            store.merge(target, parsed, next)
+            for (entry in parsed) {
+                if (entry.state == "deleted") {
+                    store.markReplicaDeleted(serverId, entry.locationId.ifBlank { target.id }, entry.id, entry.deletedAt ?: System.currentTimeMillis())
+                }
+            }
+            revision = next
+            reconcile = false
+        } while (more)
     }
 
     private fun syncLocations(api: com.pocketdrive.mobile.transport.PocketDriveApi, serverId: String) {
@@ -200,14 +234,17 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
         media: List<LocalMedia>,
         paused: () -> Boolean,
         allowAutomatic: (LocalMedia) -> Boolean,
+        allowFolder: (LocalMedia) -> Boolean = { true },
+        scopeFilter: (LocalMedia) -> Boolean = { true },
         update: (Progress?, BackupRecord) -> Unit,
     ) {
         val target = destination(session)
         val records = store.records(target)
-        val pending = media.filter { records[it.key]?.status in setOf("queued", "backing_up") }
+        val pending = media.filter { records[it.key]?.status in setOf("queued", "backing_up") && scopeFilter(it) }
         session.open().use { api ->
             for (item in pending) {
                 if (paused()) return
+                if (!allowFolder(item)) continue
                 var row = checkNotNull(records[item.key])
                 if (row.automatic && !allowAutomatic(item)) continue
                 if (row.signature != item.signature()) {
@@ -215,7 +252,7 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
                     store.save(target, row)
                 }
                 val isAutomatic = row.automatic
-                val interrupted = { paused() || isAutomatic && !allowAutomatic(item) }
+                val interrupted = { paused() || !allowFolder(item) || (isAutomatic && !allowAutomatic(item)) }
                 try {
                     val hash = row.hash ?: digest(item, interrupted)
                     val operation = row.operation ?: UUID.randomUUID().toString()
@@ -273,6 +310,29 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
                         backedUpAt = now,
                         verifiedAt = now,
                     ))
+                    store.saveManifestEntry(
+                        target.server,
+                        RemoteMedia(
+                            id = complete.id,
+                            key = item.key,
+                            name = item.name,
+                            path = item.relativePath,
+                            album = item.album,
+                            mime = item.mime,
+                            captured = item.capturedAt,
+                            modified = item.modifiedAt,
+                            size = item.size,
+                            hash = hash,
+                            backedUp = now,
+                            verified = now,
+                            state = "verified",
+                            locationId = target.id,
+                            assetId = complete.id,
+                            locationName = session.storage.optString("name", ""),
+                        ),
+                    )
+                    // Pre-warm offline thumbnail cache while the Android original is guaranteed available.
+                    cacheLocalThumbnail(item, hash)
                 } catch (_: Paused) {
                     row = row.copy(status = "queued")
                     store.save(target, row)
@@ -292,6 +352,46 @@ class BackupEngine(private val context: Context, val store: BackupStore) {
                 } finally {
                     update(null, row)
                 }
+            }
+        }
+    }
+
+    fun deleteBackups(session: ConnectedServer, targets: List<Pair<String, String>>): BackupDeleteResult {
+        val serverId = session.trusted.id
+        val responseJson = session.open().use { api -> api.deleteBackups(targets) }
+        val result = BackupDeleteResult.from(responseJson)
+        val affectedHashes = hashSetOf<String>()
+        val existingManifestByReplica = store.allLibraryManifest(serverId).associateBy { it.locationId to it.id }
+
+        for (item in result.results) {
+            if (!item.succeeded) continue
+            existingManifestByReplica[item.locationId to item.replicaId]?.hash?.let { affectedHashes.add(it) }
+            store.markReplicaDeleted(serverId, item.locationId, item.replicaId)
+        }
+
+        for (sha in affectedHashes) {
+            if (!store.hasAnyNonDeletedReplicaForHash(serverId, sha)) {
+                thumbCache.delete(sha)
+            }
+        }
+        return result
+    }
+
+    fun markReplicaMissing(serverId: String, locationId: String, replicaId: String) {
+        store.markReplicaMissing(serverId, locationId, replicaId)
+    }
+
+    fun cacheLocalThumbnail(item: LocalMedia, sha256: String) {
+        if (thumbCache.exists(sha256)) return
+        runCatching {
+            val bitmap = context.contentResolver.loadThumbnail(item.uri, android.util.Size(256, 256), null)
+            try {
+                val out = java.io.ByteArrayOutputStream()
+                if (bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)) {
+                    thumbCache.save(sha256, out.toByteArray())
+                }
+            } finally {
+                bitmap.recycle()
             }
         }
     }
