@@ -88,6 +88,10 @@ class BackupPanel(private val activity: Activity) {
     private var lastProgressRefresh = 0L
     private var activeScopeLabel: String? = null
     @Volatile private var session: ConnectedServer? = null
+    internal val mapSession get() = session
+    internal val mapStore get() = store
+    internal val mapViewer get() = library
+    internal val mapCache get() = thumbCache
     @Volatile private var active = false
     @Volatile private var closed = false
     private var statusMessage = ""
@@ -730,6 +734,7 @@ class BackupPanel(private val activity: Activity) {
             if (locked) {
                 try {
                     engine.reconcile(current, local)
+                    com.pocketdrive.mobile.places.PlaceWorker.syncSoon(activity)
                     if (current.storage.optBoolean("available") && !preferences.paused) {
                         if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
                             val saved = store.records(target)

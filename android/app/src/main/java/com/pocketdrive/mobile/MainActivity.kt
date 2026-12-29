@@ -48,13 +48,16 @@ import com.pocketdrive.mobile.gallery.MediaViewer
 import com.pocketdrive.mobile.gallery.Thumbnails
 import com.pocketdrive.mobile.gallery.dp
 import com.pocketdrive.mobile.gallery.rounded
+import com.pocketdrive.mobile.places.MapPanel
+import com.pocketdrive.mobile.places.Places
+import com.pocketdrive.mobile.places.privacy
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class MainActivity : Activity() {
     private enum class Tab(val title: String) {
-        PHOTOS("Photos"), ALBUMS("Albums"), BACKUP("Backup"), SETTINGS("Settings"),
+        PHOTOS("Photos"), ALBUMS("Albums"), MAP(""), BACKUP("Backup"), SETTINGS("Settings"),
     }
     private enum class Filter(val title: String) {
         ALL("All media"), PHOTOS("Photos only"), VIDEOS("Videos only"), BACKED("Backed up"),
@@ -69,6 +72,7 @@ class MainActivity : Activity() {
     private lateinit var thumbnails: Thumbnails
     private lateinit var catalog: MediaCatalog
     private lateinit var panel: BackupPanel
+    private lateinit var mapPanel: MapPanel
     private lateinit var grid: RecyclerView
     private lateinit var gridAdapter: GalleryGrid
     private lateinit var gridLayout: GridLayoutManager
@@ -108,6 +112,7 @@ class MainActivity : Activity() {
             viewer?.updateDetails()
             if (tab == Tab.PHOTOS) refreshPhotos()
             else if (tab == Tab.ALBUMS) refreshAlbums()
+            mapPanel.connectionChanged()
         }
     }
     private val mediaObserver = object : ContentObserver(handler) {
@@ -124,6 +129,9 @@ class MainActivity : Activity() {
         thumbnails = Thumbnails(this)
         columns = preferences.getInt("columns", 3).coerceIn(2, 6)
         panel = BackupPanel(this)
+        mapPanel = MapPanel(this, panel, { key -> library.firstOrNull { it.key == key } },
+            { showViewer(it, listOf(it)) }, ::openPermissionSettings, ::scan, { showTab(Tab.MAP) })
+        mapPanel.restoreState(savedInstanceState)
         val root = FrameLayout(this)
         shell = root
         shell.setBackgroundColor(colors.surface)
@@ -157,7 +165,7 @@ class MainActivity : Activity() {
         }
         main.addView(navigation, LinearLayout.LayoutParams(-1, -2))
         setContentView(root)
-        showTab(Tab.PHOTOS)
+        showTab(if (savedInstanceState?.getBoolean("map") == true) Tab.MAP else Tab.PHOTOS)
         panel.onChanged = {
             handler.removeCallbacks(refreshStatus)
             handler.postDelayed(refreshStatus, 160)
@@ -174,11 +182,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        mapPanel.resume()
+        Places.refresh(this)
         scan()
         panel.resume()
     }
 
     override fun onPause() {
+        mapPanel.pause()
         viewer?.pause()
         super.onPause()
     }
@@ -219,6 +230,7 @@ class MainActivity : Activity() {
     }
 
     private fun onLibraryChanged() {
+        mapPanel.libraryChanged()
         if (tab == Tab.PHOTOS) {
             refreshPermissions()
             refreshPhotos()
@@ -226,6 +238,7 @@ class MainActivity : Activity() {
     }
 
     private fun showTab(next: Tab) {
+        mapPanel.detach()
         if (tab != next) selectionState.resetForTabChange()
         tab = next
         albumAdapter = null
@@ -233,12 +246,13 @@ class MainActivity : Activity() {
         navigation.removeAllViews()
         for (entry in Tab.entries) {
             val active = entry == tab
-            navigation.addView(action(entry.title, active) { showTab(entry) },
+            navigation.addView(action(if (entry == Tab.MAP) getString(R.string.map_tab) else entry.title, active) { showTab(entry) },
                 LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
         }
         when (next) {
             Tab.PHOTOS -> buildPhotos()
             Tab.ALBUMS -> buildAlbums()
+            Tab.MAP -> mapPanel.attach(body)
             Tab.BACKUP -> body.addView(panel.dashboard(), FrameLayout.LayoutParams(-1, -1))
             Tab.SETTINGS -> buildSettings()
         }
@@ -632,6 +646,8 @@ class MainActivity : Activity() {
         }
         page.addView(heading)
         page.addView(action("Gallery grid density") { chooseDensity() })
+        page.addView(action(getString(R.string.map_offline)) { mapPanel.packages.show() })
+        page.addView(action(getString(R.string.map_privacy)) { mapPanel.privacy() })
         page.addView(action("Manage media permissions") {
             if (hasFullLibraryAccess()) openPermissionSettings() else requestLibraryAccess()
         })
@@ -651,12 +667,12 @@ class MainActivity : Activity() {
         body.addView(ScrollView(this).apply { addView(page) }, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun showViewer(item: LocalMedia) {
-        val index = visible.indexOfFirst { it.key == item.key }
+    private fun showViewer(item: LocalMedia, items: List<LocalMedia> = visible) {
+        val index = items.indexOfFirst { it.key == item.key }
         if (index < 0) return
         val opened = MediaViewer(
             activity = this,
-            media = visible,
+            media = items,
             startAt = index,
             status = panel::status,
             details = panel::backupDetails,
@@ -799,6 +815,7 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (mapPanel.packages.result(requestCode, resultCode, data)) return
         when (requestCode) {
             REQUEST_DELETE -> if (resultCode == RESULT_OK) { closeViewer(); scan() }
             REQUEST_LEGACY_DELETE -> {
@@ -855,7 +872,14 @@ class MainActivity : Activity() {
         if (hasGalleryBack()) galleryBack() else super.onBackPressed()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("map", tab == Tab.MAP)
+        if (tab == Tab.MAP) mapPanel.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
+        mapPanel.close()
         destroyed = true
         unregisterBackGesture?.invoke()
         contentResolver.unregisterContentObserver(mediaObserver)

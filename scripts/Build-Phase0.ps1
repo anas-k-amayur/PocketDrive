@@ -29,6 +29,8 @@ function Copy-WindowsNotices([string] $ProjectPath, [string] $PublishDirectory) 
     $noticeDirectory = Join-Path $PublishDirectory 'licenses'
     New-Item -ItemType Directory -Path $noticeDirectory -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $workspace 'THIRD_PARTY_LICENSES.md') -Destination $noticeDirectory
+    Copy-Item -Path (Join-Path $workspace 'licenses\*.txt') -Destination $noticeDirectory
+    Copy-Item -LiteralPath (Join-Path $workspace 'docs\MAP_DATA_LICENSES.md') -Destination $noticeDirectory
 
     $assetsPath = Join-Path (Split-Path -Parent $ProjectPath) 'obj\project.assets.json'
     $assets = Get-Content -LiteralPath $assetsPath -Raw | ConvertFrom-Json
@@ -54,6 +56,8 @@ if (!$AndroidOnly) {
     $testBuildDirectory = Join-Path (Split-Path -Parent $testProject) 'obj\phase0-artifacts'
     & $DotnetPath run --project $testProject -c Release --artifacts-path $testBuildDirectory
     Assert-ExitCode 'Windows localhost integration tests'
+    & $DotnetPath run --project (Join-Path $workspace 'windows\PocketDrive.Desktop.Tests') -c Release
+    Assert-ExitCode 'WPF map rendering tests'
 
     $architectures = @('win-x64')
     if ($Arm64) { $architectures += 'win-arm64' }

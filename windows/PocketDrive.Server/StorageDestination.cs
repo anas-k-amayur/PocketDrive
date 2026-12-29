@@ -330,6 +330,15 @@ internal sealed class StorageDestination : IDisposable
             info.Filesystem), health == LocationHealth.Available ? root : null);
     }
 
+    // Indexing only needs a validated root. Avoid computing full library statistics per photo.
+    internal string? ResolveIndexRoot(Guid locationId)
+    {
+        var raw = LoadRawLocations().FirstOrDefault(r => r.Id == locationId);
+        if (raw is null) return null;
+        var result = ProbeAndPersist(raw);
+        return result.Health == LocationHealth.Available ? result.Root : null;
+    }
+
     public (StorageLocationInfo? Info, string? Root) ResolveLocation(Guid locationId)
     {
         var raw = LoadRawLocations().FirstOrDefault(r => r.Id == locationId);

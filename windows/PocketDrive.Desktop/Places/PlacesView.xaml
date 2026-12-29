@@ -1,0 +1,84 @@
+<UserControl x:Class="PocketDrive.Desktop.Places.PlacesView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="clr-namespace:PocketDrive.Desktop.Places">
+    <UserControl.Resources>
+        <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Margin" Value="0,0,5,5"/>
+            <Setter Property="Padding" Value="9,3"/>
+        </Style>
+    </UserControl.Resources>
+    <DockPanel>
+        <WrapPanel DockPanel.Dock="Top">
+            <TextBlock Text="Places" Style="{StaticResource SectionTitle}" Margin="0,0,12,6"/>
+            <ComboBox x:Name="Profiles" Width="152" DisplayMemberPath="DisplayName" SelectionChanged="ProfileChanged"
+                      AutomationProperties.Name="Map profile"/>
+            <ComboBox x:Name="Search" IsEditable="True" Width="184" KeyDown="SearchKey" IsTextSearchEnabled="True"
+                      AutomationProperties.Name="Search places, filenames and albums" ToolTip="Place, filename, album or latitude, longitude"/>
+            <Button Content="Search" Click="SearchClick"/>
+            <Button x:Name="FilterButton" Content="Filters" Click="FiltersClick"/>
+            <Button Content="Clear" Click="ClearFilters" ToolTip="Clear search, selection and all filters"/>
+            <Button Content="Offline Maps" Click="MapsClick"/>
+            <Button Content="Privacy" Click="PrivacyClick" ToolTip="Photo Locations and indexing"/>
+        </WrapPanel>
+        <WrapPanel DockPanel.Dock="Top">
+            <ComboBox x:Name="Mode" Width="112" AutomationProperties.Name="Map mode" SelectionChanged="ModeChanged">
+                <ComboBoxItem Content="Clusters"/>
+                <ComboBoxItem Content="Markers"/>
+                <ComboBoxItem Content="Heatmap"/>
+            </ComboBox>
+            <ComboBox x:Name="Browse" Width="176" AutomationProperties.Name="Browse photos" SelectionChanged="BrowseChanged"/>
+            <Button Content="View area" Click="AreaClick" ToolTip="Show photos in view. Shift-drag for a smaller rectangle."/>
+            <Button Content="Fit" Click="FitClick" ToolTip="Fit all matching photos"/>
+            <Button Content="World" Click="WorldClick"/>
+            <Button Content="Saved" Click="SavedClick"/>
+            <Button Content="Night" Click="NightClick" ToolTip="Switch between light and dark map styles"/>
+            <Button Content="Full screen" Click="FullClick" ToolTip="Press Escape to exit"/>
+        </WrapPanel>
+        <TextBlock DockPanel.Dock="Bottom" x:Name="IndexStatus" Style="{StaticResource SubtleText}" FontSize="12" Margin="0,5,0,0"/>
+        <TextBlock DockPanel.Dock="Bottom" x:Name="Status" FontWeight="SemiBold" Margin="0,5,0,0" AutomationProperties.LiveSetting="Polite"/>
+        <Border DockPanel.Dock="Top" x:Name="Welcome" Background="#E0EDF8" Padding="10,6" CornerRadius="6" Margin="0,0,0,6" Visibility="Collapsed">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" VerticalAlignment="Center" Content="Enable indexing" Style="{StaticResource PrimaryButton}" Click="EnableClick"/>
+                <TextBlock Text="Indexing is off. Read location information saved in photos and videos for this profile and process it locally. Sharing with paired devices is a separate setting." VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Grid ClipToBounds="True">
+                <local:MapSurface x:Name="Surface" AutomationProperties.Name="Photo map. Use arrows to pan, plus or minus to zoom and Enter to browse the view."/>
+                <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10">
+                    <Button Content="+" Width="38" FontSize="19" ToolTip="Zoom in" Click="ZoomIn"/>
+                    <Button Content="−" Width="38" FontSize="19" ToolTip="Zoom out" Click="ZoomOut"/>
+                </StackPanel>
+                <Border Background="#EEFFFFFF" VerticalAlignment="Bottom" Padding="6,4">
+                    <StackPanel>
+                        <TextBlock x:Name="Legend" FontSize="11"/>
+                        <TextBlock x:Name="MapStatus" FontSize="11" Style="{StaticResource SubtleText}"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+            <Border x:Name="Sheet" Grid.Column="1" Visibility="Collapsed" Background="White" Width="300" Padding="10" CornerRadius="0,8,8,0">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top">
+                        <Button Content="×" DockPanel.Dock="Right" ToolTip="Close panel" Click="CloseSheet"/>
+                        <TextBlock x:Name="Heading" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <WrapPanel DockPanel.Dock="Bottom">
+                        <Button Content="Previous" x:Name="Prev" Click="PrevClick"/>
+                        <Button Content="Next" x:Name="Next" Click="NextClick"/>
+                        <TextBlock x:Name="Page" FontSize="12" VerticalAlignment="Center"/>
+                    </WrapPanel>
+                    <WrapPanel x:Name="Actions" DockPanel.Dock="Top"/>
+                    <ScrollViewer x:Name="Scroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="Cards"/>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </Grid>
+    </DockPanel>
+</UserControl>

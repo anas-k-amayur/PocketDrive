@@ -1,0 +1,13 @@
+# Photo Locations
+
+Location indexing and location sync are separate opt-ins. Location information is read from your photos and processed locally on your device. No live or background location permission is requested. The renderer does not request map tiles, geocoding or analytics from an external service.
+
+Android keeps the gallery's existing MediaStore access. On Android 10–12 grant media read access, on 13+ choose photos and videos, and on 14+ the selected subset is supported. ACCESS_MEDIA_LOCATION permits reading EXIF through MediaStore.setRequireOriginal. Denial leaves normal gallery access subject to the separate media grants. Regrant through app settings. Original-byte backups already use the same permission independently of Places. Turning off Places cannot remove GPS embedded in an original that you choose to back up.
+
+Use **Settings → Privacy · Photo Locations** or **Privacy** on the map to stop indexing, control identification, timeline, trip suggestions and sync, and exclude albums on Android or device folders within a Windows profile. These exclusions do not change backup selection. Review volumes and folders before sharing. Sync uses authenticated local HTTPS and sends coordinates and manual edits to the paired PC for authorized backup assets. Other authorized devices in that folder may see them. Disabling sync does not recall previously sent records.
+
+* A manual point changes PocketDrive metadata only. Clearing an override falls back to the observed position when available. Hide suppresses the marker. Remove is a logical privacy tombstone, not secure file erasure. A local observation can remain in the private database.
+* Use **Clear indexed GPS** to purge readings, cached place labels and trip groupings. Review the prompt about retaining manual edits. Desktop stops indexing and writes removal revisions. If desktop sync stays enabled those changes may propagate. Android stops indexing and sync and clears local observations and sync cursors. Enabling sync again can retrieve server data. To remove a shared location explicitly use Remove while sync is enabled and allow the change to reach the PC first.
+* Search history, saved places, viewport state, exported packages and existing backup files are separate. Clear history and delete saved points separately. Stopping indexing retains existing data. Do not distribute the local database, map preferences or cached thumbnails.
+* Local storage uses the existing Windows user directory and Android application sandbox. Places data is not separately encrypted. Cached authorization cannot detect a remote revocation while disconnected. Reconnect to refresh authorization. No automated test substitutes for the [device checks](PLACES_TEST_MATRIX.md).
+

@@ -1,0 +1,3 @@
+<resources>
+    <string-array name="map_symbols"><item>D</item><item>✓</item><item>B</item><item>!</item><item>×</item><item>±</item></string-array>
+</resources>

@@ -1,0 +1,78 @@
+<resources>
+    <string name="map_transfer_bytes">%1$d / %2$s bytes</string>
+    <string name="map_caption">%1$s\n%2$s</string>
+    <string name="map_date_range">%1$s – %2$s</string>
+    <string name="map_page">%1$d–%2$d / %3$d  ·  %4$d ✓\n%5$s</string>
+    <string name="map_counts">%1$d visible · %2$d matching · %3$d filters</string>
+    <string name="map_progress">%1$d discovered · %2$d processed · %3$d located · %4$d without GPS · %5$d pending · %6$d denied · %7$d failed</string>
+    <string name="map_confirm">%1$d selected · %2$d with locations\n%3$s\nThis changes app metadata for matching items. Original files stay unchanged.</string>
+    <string-array name="map_modes">
+        <item>Photo clusters</item>
+        <item>Small markers</item>
+        <item>Heatmap</item>
+    </string-array>
+    <string-array name="map_source">
+        <item>All photos</item>
+        <item>On device</item>
+        <item>Backed up</item>
+        <item>Backup only</item>
+        <item>Not backed up</item>
+        <item>Unavailable</item>
+    </string-array>
+    <string-array name="map_sections">
+        <item>Map</item>
+        <item>Photos Without Location</item>
+        <item>Pending</item>
+        <item>Permission denied</item>
+        <item>Unreadable or unsupported</item>
+        <item>Hidden or removed</item>
+        <item>Sync conflicts</item>
+        <item>All records</item>
+    </string-array>
+    <string-array name="map_groups">
+        <item>Countries</item>
+        <item>Nearby towns and named places</item>
+        <item>Manual places</item>
+        <item>Recently visited</item>
+        <item>Frequently visited</item>
+        <item>Years</item>
+        <item>Months</item>
+        <item>Days</item>
+        <item>Trips</item>
+        <item>Albums</item>
+        <item>Devices</item>
+        <item>States</item>
+        <item>Districts</item>
+        <item>Cities</item>
+    </string-array>
+    <string-array name="map_badges">
+        <item>On device</item>
+        <item>On device and backed up</item>
+        <item>Backup only</item>
+        <item>Backup unavailable</item>
+        <item>Missing on drive</item>
+        <item>Mixed</item>
+    </string-array>
+    <string-array name="map_dates">
+        <item>Any date</item>
+        <item>Today</item>
+        <item>Yesterday</item>
+        <item>Last 7 days</item>
+        <item>Last 30 days</item>
+        <item>This month</item>
+        <item>This year</item>
+        <item>Custom dates</item>
+    </string-array>
+    <string-array name="map_gps">
+        <item>Any location source</item>
+        <item>Manual</item>
+        <item>Photo EXIF</item>
+        <item>Video</item>
+        <item>Synchronized</item>
+    </string-array>
+    <string-array name="map_kind">
+        <item>Photos and videos</item>
+        <item>Photos</item>
+        <item>Videos</item>
+    </string-array>
+</resources>

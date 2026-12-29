@@ -49,6 +49,22 @@ public partial class GalleryView : UserControl
         LoadPage();
     }
 
+    public void Locate(GalleryItemView photo)
+    {
+        suppressingFilters = true;
+        try
+        {
+            SelectByValue<Guid?>(ProfileFilter, photo.ProfileId);
+            RepopulateFolders(photo.ProfileId, photo.FolderId);
+            RepopulateAlbums(photo.ProfileId, photo.FolderId, photo.Album);
+            TypeFilter.SelectedIndex = StatusFilter.SelectedIndex = LocationFilter.SelectedIndex = 0;
+            SearchBox.Text = photo.Name;
+            pageOffset = 0;
+        }
+        finally { suppressingFilters = false; }
+        LoadPage();
+    }
+
     public void CancelPending()
     {
         thumbCts?.Cancel();

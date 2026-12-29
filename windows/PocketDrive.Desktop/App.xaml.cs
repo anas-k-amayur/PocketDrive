@@ -7,8 +7,13 @@ namespace PocketDrive.Desktop;
 
 public partial class App : Application
 {
+    private readonly bool resourcesOnly;
+    public App() { }
+    internal App(bool resourcesOnly) => this.resourcesOnly = resourcesOnly;
+
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (resourcesOnly) return;
         base.OnStartup(e);
         try
         {

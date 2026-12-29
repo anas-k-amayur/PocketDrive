@@ -37,6 +37,9 @@ try
             info.GetProperty("protocolVersion").GetInt32() == PhaseZeroServer.ProtocolVersion,
             "Pairing and server information differ.");
         await Expect(client.PostAsJsonAsync(Api + "/poc/echo", new { message = "Offline" }), HttpStatusCode.Unauthorized);
+        await Expect(client.GetAsync(Api + "/maps/packages"), HttpStatusCode.Unauthorized);
+        await Expect(client.GetAsync(Api + "/maps/packages/" + new string('0',64) + "/content"), HttpStatusCode.Unauthorized);
+        await Expect(client.GetAsync(Api + "/places/capabilities"), HttpStatusCode.Unauthorized);
 
         var supersededCode = server.CreatePairingCode();
         var session = server.CreatePairingSession();
@@ -52,6 +55,7 @@ try
         await Expect(client.PostAsJsonAsync(Api + "/pairing/verify", new { code, deviceName = "Test" }),
             HttpStatusCode.Unauthorized);
         Authorize(client, token);
+        await MapRegression.Run(server, client);
         using (var malformed = new StringContent("{", System.Text.Encoding.UTF8, "application/json"))
             await Expect(client.PostAsync(Api + "/poc/echo", malformed), HttpStatusCode.BadRequest);
         var echo = await Read(client.PostAsJsonAsync(Api + "/poc/echo", new { message = "Offline" }), HttpStatusCode.OK);
@@ -167,7 +171,9 @@ try
         using var client = Client(server, fingerprint);
         Authorize(client, token);
         await MediaRegression.VerifyRestart(server, client, savedMedia);
+        await PlacesRegression.Run(server, client, savedMedia.DestinationId);
         Check(server.RevokeAllDevices() == 2, "Expected two revoked devices.");
+        await Expect(client.GetAsync(Api + "/places/changes"), HttpStatusCode.Unauthorized);
         await Expect(client.GetAsync(PathFor(id)), HttpStatusCode.Unauthorized);
     }
     await MultiLocationRegression.RunAll();

@@ -11,3 +11,9 @@ Windows stores original files under the selected folder in `PocketDrive/Backups`
 Build the apps with `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Phase0.ps1`. See [build prerequisites](docs/BUILD.md), the [roadmap](docs/DEVELOPMENT_ROADMAP.md) and the [test procedure](docs/TESTING.md).
 
 The Windows and Android physical acceptance matrix is pending.
+
+## PocketDrive Places
+
+Open **Map** and choose whether to index coordinates embedded in your media. On Android allow photo location metadata when prompted. On Windows select the profile first. Use **Settings → Offline Maps** for a regional raster package and **Privacy → Photo Locations** for separate sharing and indexing choices. Maps use a bundled Natural Earth world overview. No online map provider or API key is configured.
+
+Read the [user guide](docs/PLACES_GUIDE.md), [offline map formats](docs/OFFLINE_MAPS.md), [location privacy](docs/LOCATION_PRIVACY.md), [implementation log](docs/PLACES_IMPLEMENTATION.md), [preview report and limitations](docs/PLACES_REPORT.md) and [pending acceptance tests](docs/PLACES_TEST_MATRIX.md) before relying on Places during travel.

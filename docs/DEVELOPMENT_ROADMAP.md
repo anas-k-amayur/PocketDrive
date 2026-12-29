@@ -14,3 +14,7 @@ PocketDrive uses a local Android gallery and a Windows backup server over a netw
 | 7 · Validation and builds | Run automated regressions, record physical acceptance independently, and publish the Android and Windows builds. |
 
 Phase 0 physical verification remains pending. Closing the phase requires a Windows computer and Android handset, including a router-free QR pairing and transfer run over an operating system hotspot. Record network topology, reconnect, interrupted transfer recovery and checksum verification in the [physical test procedure](TESTING.md). Track build and automated test results separately from physical outcomes.
+
+## Places extension
+
+Places builds on the gallery, backup library and restore stages. [Implementation log](PLACES_IMPLEMENTATION.md) covers renderer, indexing, map UI, package management, synchronization, place lookup, editing and validation milestones. Automated checks do not close Phase 0 or [Places device acceptance](PLACES_TEST_MATRIX.md).

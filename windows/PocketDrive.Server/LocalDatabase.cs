@@ -7,7 +7,7 @@ namespace PocketDrive.Server;
 [SupportedOSPlatform("windows")]
 internal sealed class LocalDatabase : IDisposable
 {
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 5;
     private readonly object sync = new();
     private readonly SqliteConnection connection;
     private bool disposed;
@@ -318,6 +318,8 @@ internal sealed class LocalDatabase : IDisposable
                     cmd.ExecuteNonQuery();
                 }
             }
+            if (version < 4) PlacesSchema.Install(cmd);
+            PlacesSchema.AddAdministrativeAreas(cmd);
             tx.Commit();
         }
     }

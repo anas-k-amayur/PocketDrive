@@ -10,3 +10,7 @@
 | Windows storage | Stores metadata, history and bounded thumbnail cache in `%LocalAppData%\PocketDrive\pocketdrive.db` (non-destructively migrated from `Phase0`), identifies drives by volume GUID + `destination.json` marker and keeps full media only on explicitly selected storage locations. |
 
 The network association is configured in the operating system. The Windows listener accepts local IPv4, including reachable private hotspot connections. Gallery queries and thumbnails run independently of the connection and backup work.
+
+## Places
+
+The opt-in [Places architecture](PLACES_ARCHITECTURE.md) extends both databases to version 5. Transfer finalization wakes indexing independently of thumbnail generation. Photos, gallery exclusion rules, deletion consent, and verified backup data retain their existing owners. The authenticated route group supports optional revision sync and paired map downloads. See [database notes](DATABASE.md), [privacy](LOCATION_PRIVACY.md) and the [Windows and Android guide](PLACES_GUIDE.md).

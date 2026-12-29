@@ -52,6 +52,7 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     {
         this.app = app;
         this.state = state;
+        Maps = new OfflineMaps(state);
         this.database = database;
         this.destinations = destinations;
         this.folders = folders;
@@ -63,6 +64,9 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         transfers = new Transfers(state, database, media);
         transfers.MediaFinalizedForThumbnail = (id, path, sha) => _ = WarmThumbnailInBackgroundAsync(id, path, sha);
         copyEngine = new LocationCopyEngine(database, destinations, folders, media);
+        Places = new PlacesService(database, media, () => transfers.ActiveCount + copyEngine.ActiveCount > 0, warmupCts.Token);
+        transfers.BackupFinished += _ => Places.Wake();
+        copyEngine.CopyFinished += _ => Places.Wake();
         copyEngine.MediaFinalizedForThumbnail = (id, path, sha) => _ = WarmThumbnailInBackgroundAsync(id, path, sha);
         copyEngine.CopyFinished += item => BackupFinishedRelay?.Invoke(item);
         transfers.BackupFinished += item => BackupFinishedRelay?.Invoke(item);
@@ -71,12 +75,14 @@ public sealed class PhaseZeroServer : IAsyncDisposable
         CertificateFingerprint = Convert.ToHexStringLower(certificate.GetCertHash(HashAlgorithmName.SHA256));
     }
 
+    public PlacesService Places { get; }
     public string CertificateFingerprint { get; }
     public string ServerId { get; }
     public string ServerName { get; } = Environment.MachineName;
     public int Port { get; private set; }
     public IPAddress ListenAddress { get; }
     public string DataDirectory => state.DirectoryPath;
+    public OfflineMaps Maps { get; }
     public MigrationReport MigrationReport { get; }
     public Func<string, CancellationToken, Task<BackupThumbnail?>>? ThumbnailProvider { get; set; }
 
@@ -347,6 +353,15 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             context.Items[typeof(AuthenticatedDevice)] = auth;
             return await next(invocation);
         });
+        trusted.MapGet("/places/capabilities", (HttpContext context) => Places.Capabilities(Auth(context)));
+        trusted.MapGet("/places/changes", (HttpContext context, long? after, int? limit) =>
+            Places.Changes(Auth(context), after ?? 0, limit ?? 100, context.RequestAborted));
+        trusted.MapPost("/places/media/{assetId:guid}/location", async (Guid assetId, HttpContext context) =>
+        {
+            LimitJsonBody(context);
+            var update = await context.Request.ReadFromJsonAsync<LocationUpdate>(context.RequestAborted);
+            return Places.Update(Auth(context), assetId, update);
+        });
         trusted.MapPost("/poc/echo", async (HttpContext context) =>
         {
             LimitJsonBody(context);
@@ -375,6 +390,8 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             transfers.Cancel(Auth(context), id, context.RequestAborted));
 
         trusted.MapGet("/storage", () => Results.Ok(GetStorage()));
+        trusted.MapGet("/maps/packages", (string? after) => Maps.Catalog(after));
+        trusted.MapGet("/maps/packages/{id}/content", (string id) => Maps.Download(id));
         trusted.MapGet("/storage/locations", (int? offset, int? limit) =>
         {
             var skip = Math.Max(0, offset ?? 0);
@@ -543,6 +560,8 @@ public sealed class PhaseZeroServer : IAsyncDisposable
             try { await app.DisposeAsync(); }
             finally
             {
+                await Places.Worker;
+                Places.CloseConnections();
                 copyEngine.Dispose();
                 warmupGate.Dispose();
                 warmupCts.Dispose();

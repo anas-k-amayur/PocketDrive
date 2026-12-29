@@ -51,6 +51,17 @@ public partial class MainWindow : Window
         Closing += OnClosing;
         _timer.Tick += OnTick;
         FoldersPage.Changed += OnChildDataChanged;
+        MapPage.Locate += photo =>
+        {
+            SwitchTab("gallery");
+            GalleryPage.Locate(photo);
+        };
+        MapPage.Fullscreen += ToggleFullscreen;
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == System.Windows.Input.Key.Escape && SidebarColumn.Width.Value == 0)
+                ToggleFullscreen();
+        };
         StoragePage.Changed += OnStorageChanged;
         DevicesPage.Changed += OnChildDataChanged;
         DevicesPage.RequestNewQr += (folderId, profileId) => ShowNewQr(folderId, profileId);
@@ -103,6 +114,7 @@ public partial class MainWindow : Window
         NavServerState.Text = $"Port {_server.Port} · Running";
 
         GalleryPage.Attach(_server);
+        MapPage.Attach(_server);
         FoldersPage.Attach(_server);
         StoragePage.Attach(_server);
         DevicesPage.Attach(_server);
@@ -114,6 +126,7 @@ public partial class MainWindow : Window
 
     private void OnHardwareDevicesChanged()
     {
+        MapPage.LibraryChanged();
         if (_closing || _server is not { } server)
             return;
         if (_dashboardRefresh.IsCompleted && _destinationChange.IsCompleted)
@@ -384,11 +397,43 @@ public partial class MainWindow : Window
     private void OpenStorage_Click(object sender, RoutedEventArgs e) => SwitchTab("storage");
     private void OpenDevices_Click(object sender, RoutedEventArgs e) => SwitchTab("devices");
 
+    private WindowState beforeFullscreen;
+    private void ToggleFullscreen()
+    {
+        if (SidebarColumn.Width.Value == 0)
+        {
+            WindowStyle = WindowStyle.SingleBorderWindow;
+            WindowState = beforeFullscreen;
+            SidebarColumn.Width = new GridLength(196);
+        }
+        else
+        {
+            beforeFullscreen = WindowState;
+            WindowStyle = WindowStyle.None;
+            WindowState = WindowState.Maximized;
+            SidebarColumn.Width = new GridLength(0);
+        }
+    }
+
+    private void Maps_Click(object sender, RoutedEventArgs e)
+    {
+        SwitchTab("map");
+        MapPage.ManageMaps();
+    }
+
+    private void Privacy_Click(object sender, RoutedEventArgs e)
+    {
+        SwitchTab("map");
+        MapPage.OpenPrivacy();
+    }
+
     private void SwitchTab(string tag)
     {
+        if (_activeTab == "map" && tag != "map" && SidebarColumn.Width.Value == 0) ToggleFullscreen();
         _activeTab = tag;
         OverviewPage.Visibility = tag == "overview" ? Visibility.Visible : Visibility.Collapsed;
         GalleryPage.Visibility = tag == "gallery" ? Visibility.Visible : Visibility.Collapsed;
+        MapPage.Visibility = tag == "map" ? Visibility.Visible : Visibility.Collapsed;
         FoldersPage.Visibility = tag == "folders" ? Visibility.Visible : Visibility.Collapsed;
         StoragePage.Visibility = tag == "storage" ? Visibility.Visible : Visibility.Collapsed;
         DevicesPage.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
@@ -398,6 +443,7 @@ public partial class MainWindow : Window
         var normal = (Style)FindResource("NavButton");
         NavOverview.Style = tag == "overview" ? active : normal;
         NavGallery.Style = tag == "gallery" ? active : normal;
+        NavMap.Style = tag == "map" ? active : normal;
         NavFolders.Style = tag == "folders" ? active : normal;
         NavStorage.Style = tag == "storage" ? active : normal;
         NavDevices.Style = tag == "devices" ? active : normal;
@@ -512,6 +558,7 @@ public partial class MainWindow : Window
     private void OnLibraryChanged() =>
         Dispatcher.InvokeAsync(() =>
         {
+            MapPage.LibraryChanged();
             if (!_closing && _server is { } server)
             {
                 if (_activeTab == "gallery")
@@ -611,6 +658,7 @@ public partial class MainWindow : Window
         _closing = true;
         _timer.Stop();
         GalleryPage.CancelPending();
+        MapPage.Detach();
         _deviceWatcher?.Dispose();
         NetworkChange.NetworkAddressChanged -= OnAddressesChanged;
         KeepComputerAwake(false);

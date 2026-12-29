@@ -46,3 +46,7 @@ Run the scenarios with both devices on an existing Wi-Fi network and repeat pair
 | Windows background | Minimize to the tray, confirm reconnect, re-open from the tray and verify backup activity and completion notification. Test opt-in startup and power state on the device. |
 
 Record app build, OS version, device model, network topology, successful/failed/pending outcome and the fixture size and checksum. Keep QR data, device credentials, real device identifiers and personal files out of the report. Phase 0 remains pending until a physical Windows and Android run passes, including a router-free hotspot transfer and recovery.
+
+## Places
+
+See [Places acceptance](PLACES_TEST_MATRIX.md), [benchmark commands](BUILD.md) and [run results](PLACES_IMPLEMENTATION.md). The automated suite uses generated EXIF, arbitrary synthetic coordinates, a temporary SQLite database, a synthetic 256-pixel PNG and local loopback servers. No handset status is inferred from JVM test results.

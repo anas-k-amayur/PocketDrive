@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.pocketdrive.mobile.gallery.LocalMedia
+import com.pocketdrive.mobile.places.PlaceSchema
 import org.json.JSONObject
 
 data class Destination(val server: String, val id: String)
@@ -45,10 +46,12 @@ data class RemoteMedia(
 fun LocalMedia.signature() = "$generation:$size:$modifiedAt:$capturedAt"
 
 class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db", null, SCHEMA_VERSION) {
+    private val app = context.applicationContext
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
-        db.execSQL("PRAGMA busy_timeout=5000")
+        // busy_timeout returns a row. execSQL rejects result sets on Android SQLite.
+        db.rawQuery("PRAGMA busy_timeout=5000", null).use { it.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -71,6 +74,7 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         db.execSQL("""CREATE TABLE manifest_cursor (server TEXT NOT NULL, destination TEXT NOT NULL,
             revision INTEGER NOT NULL, PRIMARY KEY(server, destination))""")
         createV2Tables(db, includeV3Columns = true)
+        PlaceSchema.statements.forEach { db.execSQL(it) }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -87,6 +91,8 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
                 db.execSQL("UPDATE manifest SET asset_id = id WHERE asset_id = ''")
                 db.execSQL("ALTER TABLE remote_replicas ADD COLUMN deleted_at INTEGER")
             }
+            if (oldVersion < 4) PlaceSchema.version4.forEach { db.execSQL(it) }
+            if (oldVersion < 5 && newVersion >= 5) PlaceSchema.version5.forEach { db.execSQL(it) }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -476,6 +482,8 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
 
     fun upsertFolders(serverId: String, folders: List<AuthorizedFolder>) {
         val db = writableDatabase
+        val changed = this.folders(serverId).map { it.folderId to it.profileId }.toSet() !=
+            folders.map { it.folderId to it.profileId }.toSet()
         db.beginTransaction()
         try {
             db.execSQL("DELETE FROM authorized_folders WHERE server_id=?", arrayOf(serverId))
@@ -487,6 +495,8 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         } finally {
             db.endTransaction()
         }
+        if (changed) com.pocketdrive.mobile.places.Places.prefs(app).edit()
+            .putLong("scope_version",android.os.SystemClock.elapsedRealtimeNanos()).apply()
     }
 
     fun folders(serverId: String): List<AuthorizedFolder> = readableDatabase.rawQuery(
@@ -521,6 +531,6 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
     }
 
     companion object {
-        const val SCHEMA_VERSION = 3
+        const val SCHEMA_VERSION = 5
     }
 }

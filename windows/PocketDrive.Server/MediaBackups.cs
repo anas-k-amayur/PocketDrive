@@ -1037,7 +1037,7 @@ internal sealed class MediaBackups
         catch { }
     }
 
-    private string? ResolveReadableLivePath(Guid assetId)
+    internal string? ResolveReadableLivePath(Guid assetId, bool forIndex = false)
     {
         var candidates = db.Read(conn =>
         {
@@ -1057,8 +1057,8 @@ internal sealed class MediaBackups
         });
         foreach (var c in candidates)
         {
-            var (info, root) = Destinations.ResolveLocation(c.LocationId);
-            if (root is null || info?.Health != LocationHealth.Available)
+            var root = forIndex ? Destinations.ResolveIndexRoot(c.LocationId) : Destinations.ResolveLocation(c.LocationId).Root;
+            if (root is null)
                 continue;
             try
             {

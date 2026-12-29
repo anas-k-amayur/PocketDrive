@@ -150,6 +150,23 @@ class PocketDriveApi(
 
     fun storage(): JSONObject = json(request("storage"))
 
+    fun placeCapabilities(): JSONObject = json(request("places/capabilities"))
+
+    fun placeChanges(after: Long): JSONObject = json(request("places/changes?after=$after&limit=100"))
+
+    fun updatePlace(assetId: String, edit: JSONObject): JSONObject =
+        json(request("places/media/${validateTransferId(assetId)}/location").post(edit.body()))
+
+    fun mapPackages(after: String?): JSONObject {
+        require(after == null || after.matches(Regex("[0-9a-f]{64}")))
+        return json(request("maps/packages" + (after?.let { "?after=$it" } ?: "")))
+    }
+
+    fun mapContent(id: String, offset: Long): Response {
+        require(id.matches(Regex("[0-9a-f]{64}")) && offset >= 0)
+        return execute(request("maps/packages/$id/content").header("Range", "bytes=$offset-"), integrityClient)
+    }
+
     fun locations(offset: Int = 0, limit: Int = 30): JSONObject =
         json(request("storage/locations?offset=$offset&limit=$limit"))
 

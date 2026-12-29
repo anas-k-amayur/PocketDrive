@@ -206,6 +206,14 @@ class RemoteLibrary(
         parentDialog.show()
     }
 
+    /** Selected by Places after checking folder, replica state and live storage availability. */
+    fun open(session: ConnectedServer, item: RemoteMedia) {
+        val replica = LibraryReplicaEntry(item,item.locationName,item.locationName,"",true)
+        open(session, OfflineLibraryItem(item.assetId,item.name,item.album,item.path,item.mime,item.size,
+            item.hash,item.captured,item.modified,LibraryItemStatus.AVAILABLE_ON_DRIVE,false,listOf(replica),
+            item,item,diskCache.exists(item.hash)),onRestored)
+    }
+
     private fun open(session: ConnectedServer?, item: OfflineLibraryItem, onStateUpdated: () -> Unit) {
         val density = activity.resources.displayMetrics.density
         val pad = (12 * density).toInt()
@@ -420,7 +428,7 @@ class RemoteLibrary(
         dialog.show()
     }
 
-    private fun restore(session: ConnectedServer, item: RemoteMedia) {
+    fun restore(session: ConnectedServer, item: RemoteMedia) {
         val video = item.mime.startsWith("video/")
         require(video || item.mime.startsWith("image/")) { "Unsupported media type for restore." }
         val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -482,6 +490,9 @@ class RemoteLibrary(
                 if (restoredLocal != null) {
                     store.index(listOf(restoredLocal))
                     if (item.hash.isNotBlank()) store.saveHash(restoredLocal, item.hash)
+                    store.writableDatabase.execSQL("INSERT OR REPLACE INTO place_restore VALUES(?,?,?,?,?)",
+                        arrayOf(session.trusted.id,item.folderId,item.assetId,restoredLocal.key,restoredLocal.signature()))
+                    com.pocketdrive.mobile.places.Places.refresh(activity)
                     val target = Destination(session.trusted.id, item.locationId.ifBlank { session.storage.optString("id") })
                     store.save(
                         target,

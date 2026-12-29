@@ -37,17 +37,21 @@ class MediaCatalog(context: Context) {
     private val resolver = app.contentResolver
 
     fun scan(signal: CancellationSignal? = null): List<LocalMedia> {
-        return buildList {
-            for (kind in Kind.entries) {
-                val uri = kind.collection(MediaStore.VOLUME_EXTERNAL)
-                read(uri, kind, signal) { cursor, columns ->
-                    while (cursor.moveToNext()) {
-                        signal?.throwIfCanceled()
-                        add(columns.read(cursor))
-                    }
+        return buildList { forEachMedia(signal) { add(it) } }
+            .sortedWith(compareByDescending<LocalMedia> { it.capturedAt }.thenByDescending { it.id })
+    }
+
+    /** Streams the current authorized selection without retaining a second copy of the library. */
+    fun forEachMedia(signal: CancellationSignal?, visit: (LocalMedia) -> Unit) {
+        for (kind in Kind.entries) {
+            val uri = kind.collection(MediaStore.VOLUME_EXTERNAL)
+            read(uri, kind, signal) { cursor, columns ->
+                while (cursor.moveToNext()) {
+                    signal?.throwIfCanceled()
+                    visit(columns.read(cursor))
                 }
             }
-        }.sortedWith(compareByDescending<LocalMedia> { it.capturedAt }.thenByDescending { it.id })
+        }
     }
 
     fun find(key: String): LocalMedia? {

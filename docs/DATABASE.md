@@ -1,0 +1,14 @@
+# Places database changes
+
+Both existing SQLite stores advance to version 5 through their normal transactional schema installers. Version 4 adds the Places tables. Version 5 adds separately indexed state, district and city fields for imported boundaries. It invalidates old derived regional labels so the worker can populate the new fields. No new EXIF pass is required for that change. Existing transfer, gallery and verification rows are retained.
+
+| Store | Tables and identity |
+|---|---|
+| Windows pocketdrive.db | media_location has a unique logical asset_id foreign key. The row stores native, supplemental and manual fields separately, with generated effective lat, lon and source. Replica triggers discover verified assets, preserve rows across partial replica loss and record final deletion. places_sequence and triggers allocate monotonically increasing revisions. |
+| Windows filtering | places_preferences and places_exclusions are profile-scoped. place_cache stores country, regional or estimated town label and dataset token. Geographic columns use a B-tree and optional place_bounds SQLite R-tree maintained by triggers. saved_places, place_trips and trip_members use profile and asset references. |
+| Android media-backup.db | place_media is unique by local key and separately by server, folder and asset. A local version signature is required. A matching source key or explicit place_restore mapping and verified bytes link a remote asset. Distinct source keys are never combined by Places solely on a digest. |
+| Android editing | place_manual contains override, action, base revision and dirty state. place_cursor keys revision by server, folder and profile. place_media holds separately synchronized fields, conflict flag, effective coordinates, projected Y, spherical unit vector and cached labels. place_bbox, place_dates, place_queue and manifest indices support retrieval. place_saved, place_trip, place_member and place_excluded are separate from backup exclusions. |
+
+Jobs use status, attempt and retry columns in the location row. The versioned sync projection includes clear, hidden and removed actions. A missing original is distinct from a disconnected volume and a deleted replica. A location does not count as backup verification. Original EXIF and manual data are never written into backup files. An older server that already collapsed identities cannot recover a distinct source solely from content.
+
+MBTiles files are independent provider data, intentionally outside the media databases. Windows stores an atomic catalog and packages in Maps under local state. Android uses private atlas files identified by lowercase SHA-256. Projected world assets are in the APK assets and embedded as .NET resources. User boundary data resides separately in boundaries.tsv. Location rebuilds preserve manual overrides. Back up application state before testing migration. No downgrade migration is provided.

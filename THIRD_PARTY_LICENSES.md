@@ -19,7 +19,16 @@ PocketDrive builds with .NET / WPF and ASP.NET Core (MIT), the Windows and Andro
 | Microsoft.Data.Sqlite | [MIT license](https://github.com/dotnet/efcore/blob/main/LICENSE.txt) |
 | SQLite / SQLitePCLRaw | [SQLite Public Domain](https://www.sqlite.org/copyright.html) / [Apache-2.0](https://github.com/ericsink/SQLitePCL.raw/blob/master/LICENSE.TXT) |
 
-Review the complete SDK and runtime redistribution notices when preparing a signed production release.
+## Places
+
+* [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/) 5.1.2 world boundaries and populated places are public domain. See [map data notices](docs/MAP_DATA_LICENSES.md).
+* [MetadataExtractor 2.10.0](https://www.nuget.org/packages/MetadataExtractor/2.10.0), Copyright Drew Noakes 2002–2026, Apache License 2.0.
+* [XmpCore 6.1.10.1](https://github.com/drewnoakes/xmp-core-dotnet#license), Copyright 2015–2021, derived from Adobe XMP SDK under the BSD 3-Clause license.
+* AndroidX ExifInterface 1.4.2 uses the AndroidX Apache License 2.0. The Android debug APK includes the license in its assets.
+* [Xerial SQLite JDBC 3.47.2.0](https://github.com/xerial/sqlite-jdbc) is used only for JVM tests.
+* Instrumentation uses AndroidX Test runner 1.6.2 and AndroidX Test JUnit 1.2.1 under [Apache 2.0](https://github.com/android/android-test/blob/main/LICENSE). Optional host tests use [Robolectric 4.16.1](https://github.com/robolectric/robolectric/blob/master/LICENSE) under the MIT license. These test libraries stay out of the app APK.
+
+The Windows distribution includes Apache-2.0.txt and XMP-BSD-3-Clause.txt. Review the complete SDK and runtime redistribution notices when preparing a signed production release.
 
 ## QRCoder
 

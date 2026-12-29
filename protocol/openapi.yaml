@@ -13,6 +13,114 @@ servers:
 security:
   - deviceToken: []
 paths:
+  /places/capabilities:
+    get:
+      summary: Check support and server consent for the current folder
+      responses:
+        '200':
+          description: The desktop controls enabled independently of Android.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, enabled, folderId, profileId]
+                properties:
+                  version: { const: 1 }
+                  enabled: { type: boolean }
+                  folderId: { type: string, format: uuid }
+                  profileId: { type: string, format: uuid }
+        '401': { description: Missing or revoked token }
+        '403': { description: No active scope }
+  /places/changes:
+    get:
+      summary: Read current rows including tombstones in ascending revision order
+      parameters:
+        - { name: after, in: query, schema: { type: integer, format: int64, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: Commit next only with the corresponding rows in this server, profile and folder.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next, hasMore, folderId, profileId]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/LocationChange' } }
+                  next: { type: integer, format: int64 }
+                  hasMore: { type: boolean }
+                  folderId: { type: string, format: uuid }
+                  profileId: { type: string, format: uuid }
+        '400': { description: Invalid cursor or page size }
+        '401': { description: Missing or revoked token }
+        '403': { description: Location sharing disabled or scope unavailable }
+  /places/media/{assetId}/location:
+    post:
+      summary: Update metadata with optimistic concurrency for an authorized asset
+      parameters:
+        - { name: assetId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [baseRevision, action]
+              properties:
+                baseRevision: { type: integer, format: int64, minimum: 0 }
+                action: { enum: [manual, sync, hidden, clear, removed] }
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+                placeName: { type: string, maxLength: 120 }
+              description: Supply both coordinates for manual or sync. Omit coordinates otherwise.
+      responses:
+        '200':
+          description: Authoritative revision after applying the mutation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocationChange' }
+        '400': { description: Invalid mutation }
+        '401': { description: Missing or revoked token }
+        '403': { description: Disabled or unauthorized }
+        '404': { description: Unknown or inaccessible asset }
+        '409': { description: Revision conflict or existing location takes priority }
+        '413': { description: Oversized request }
+  /maps/packages:
+    get:
+      summary: List regional maps explicitly shared with all paired devices
+      parameters:
+        - { name: after, in: query, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+      responses:
+        '200':
+          description: Up to 30 packages sorted by SHA-256. Use next as after until null.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, maxItems: 30, items: { $ref: '#/components/schemas/MapPackage' } }
+                  next: { type: [string, 'null'] }
+        '400': { description: Invalid cursor }
+        '401': { description: Missing or revoked token }
+  /maps/packages/{id}/content:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+        - { name: Range, in: header, schema: { type: string }, example: 'bytes=65536-' }
+      responses:
+        '200':
+          description: Full file. Verify byte length and SHA-256 before installation.
+          content:
+            application/vnd.sqlite3: { schema: { type: string, format: binary } }
+        '206':
+          description: Single byte range
+          headers:
+            Content-Range: { schema: { type: string } }
+          content:
+            application/vnd.sqlite3: { schema: { type: string, format: binary } }
+        '401': { description: Missing or revoked token }
+        '404': { description: Map unavailable or private }
+        '416': { description: Unsatisfiable byte range }
   /server/health:
     get:
       security: []
@@ -463,6 +571,33 @@ components:
               title: { type: string }
               type: { type: string }
   schemas:
+    LocationChange:
+      type: object
+      required: [assetId, revision, action, source, status, capturedAt]
+      properties:
+        assetId: { type: string, format: uuid }
+        revision: { type: integer, format: int64 }
+        action: { enum: [original, manual, hidden, clear, removed, deleted] }
+        latitude: { type: [number, 'null'], minimum: -90, maximum: 90 }
+        longitude: { type: [number, 'null'], minimum: -180, maximum: 180 }
+        placeName: { type: [string, 'null'] }
+        capturedAt: { type: integer, format: int64, description: Unix milliseconds }
+        source: { type: string }
+        status: { type: string }
+    MapPackage:
+      type: object
+      required: [id, name, version, bounds, size, minZoom, maxZoom, attribution, installed, shared]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of complete MBTiles file }
+        name: { type: string }
+        version: { type: string }
+        attribution: { type: string }
+        bounds: { type: array, minItems: 4, maxItems: 4, items: { type: number }, description: 'West, south, east, north in degrees' }
+        minZoom: { type: integer, minimum: 0, maximum: 22 }
+        maxZoom: { type: integer, minimum: 0, maximum: 22 }
+        size: { type: integer, format: int64 }
+        installed: { type: string, format: date-time }
+        shared: { const: true }
     MediaMetadata:
       type: object
       required: [key, name, relativePath, album, mimeType, capturedAt, modifiedAt]

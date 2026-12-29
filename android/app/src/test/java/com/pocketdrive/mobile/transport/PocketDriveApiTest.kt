@@ -11,6 +11,34 @@ import java.security.MessageDigest
 import javax.net.ssl.SSLException
 
 class PocketDriveApiTest {
+    @Test fun `authenticated region resume and location revision calls`() {
+        withServer { server, certificate ->
+            val id = "b".repeat(64)
+            val token = "c".repeat(64)
+            server.enqueue(json("""{"items":[],"next":null}"""))
+            server.enqueue(MockResponse().setResponseCode(206).setBody("tail").setHeader("Content-Range","bytes 8-11/12"))
+            server.enqueue(json("""{"version":1,"enabled":true}"""))
+            server.enqueue(json("""{"next":19,"items":[],"hasMore":false}"""))
+            server.enqueue(MockResponse().setResponseCode(409))
+            PocketDriveApi(server.url("/"),fingerprint(certificate),null,token).use { api ->
+                assertThrows(IllegalArgumentException::class.java) { api.mapContent("../bad",0) }
+                api.mapPackages(null)
+                api.mapContent(id,8).use { assertEquals("tail",it.body!!.string()) }
+                assertEquals(1,api.placeCapabilities().getInt("version"))
+                assertEquals(19L,api.placeChanges(19).getLong("next"))
+                assertEquals(409,assertThrows(ApiFailure::class.java) {
+                    api.updatePlace("3f66ef82-03f2-4776-b80b-e81d215abf4b",
+                        org.json.JSONObject().put("baseRevision",19).put("action","hidden"))
+                }.status)
+            }
+            val requests = List(5) { server.takeRequest() }
+            requests.forEach { assertEquals("Bearer $token",it.getHeader("Authorization")) }
+            assertEquals("/api/v1/maps/packages/$id/content",requests[1].path)
+            assertEquals("bytes=8-",requests[1].getHeader("Range"))
+            assertEquals("/api/v1/places/changes?after=19&limit=100",requests[3].path)
+            assertEquals("POST",requests.last().method)
+        }
+    }
     @Test
     fun `parses local endpoints and rejects URL credentials or resource paths`() {
         assertEquals(DEFAULT_PORT, parseEndpoint("192.168.0.5").port)
