@@ -34,6 +34,8 @@ internal class AtlasView(context: Context) : View(context) {
     var selectArea = false
     private var rectangle: RectF? = null
     var overview: List<World.Country> = emptyList()
+    var detail = emptyList<AtlasDetail.Placement>()
+    private val painter = DetailPainter(density,colors.dark)
     var markers = emptyList<Marker>()
     var tiles = emptyList<Tile>()
     var mode = 0
@@ -152,7 +154,8 @@ internal class AtlasView(context: Context) : View(context) {
         c.drawColor(if (colors.dark) 0xff142939.toInt() else 0xffd8ebef.toInt())
         pen.style = Paint.Style.FILL
         val half = width / (size * 2)
-        for (wrap in floor(cx-half).toInt()..floor(cx+half).toInt()) for (country in overview) {
+        if (zoom >= 4 && detail.isNotEmpty()) painter.draw(c,detail,cx,cy,size,zoom)
+        else for (wrap in floor(cx-half).toInt()..floor(cx+half).toInt()) for (country in overview) {
             val b = country.bounds
             val left = screenX(Mercator.x(b.west)+wrap)
             val right = screenX(Mercator.x(b.east)+wrap)

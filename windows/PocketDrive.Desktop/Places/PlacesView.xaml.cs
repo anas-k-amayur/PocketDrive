@@ -11,7 +11,7 @@ namespace PocketDrive.Desktop.Places;
 
 public partial class PlacesView : UserControl
 {
-    private sealed record Preferences(PlaceQuery Query, double Latitude, double Longitude, int Zoom, bool Night, int Mode, string[] History);
+    private sealed record Preferences(PlaceQuery Query, double Latitude, double Longitude, int Zoom, bool Night, int Mode, string[] History, string? BasemapId = null);
     private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromSeconds(10) };
     private PhaseZeroServer? server;
     private IPlacesService Places => server!.Places;
@@ -71,6 +71,7 @@ public partial class PlacesView : UserControl
         if (Profile != null) LoadProfile(Profile.ProfileId);
         else
         {
+            SetBasemap(null);
             Status.Text = "Choose a profile in Folders to start indexing.";
             RefreshMap();
         }
@@ -108,6 +109,7 @@ public partial class PlacesView : UserControl
             Surface.Night = false;
             Mode.SelectedIndex = 0;
         }
+        SetBasemap(prefs?.Query?.ProfileId == id ? prefs.BasemapId : null);
         Search.Text = filter.Search ?? "";
         Suggestions();
         Welcome.Visibility = settings.Enabled ? Visibility.Collapsed : Visibility.Visible;
@@ -124,7 +126,7 @@ public partial class PlacesView : UserControl
     {
         if (!ready || server == null) return;
         var view = Surface.View;
-        var value = new Preferences(filter, view.Latitude, view.Longitude, view.Zoom, Surface.Night, Mode.SelectedIndex, history.ToArray());
+        var value = new Preferences(filter, view.Latitude, view.Longitude, view.Zoom, Surface.Night, Mode.SelectedIndex, history.ToArray(), basemapId);
         try
         {
             var json = JsonSerializer.Serialize(value);
@@ -147,6 +149,7 @@ public partial class PlacesView : UserControl
         cache.Clear();
         eviction.Clear();
         Surface.ShowPins([]);
+        ClearTiles();
         Search.Text = "";
         Search.ItemsSource = null;
         history.Clear();

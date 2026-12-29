@@ -23,13 +23,67 @@ public sealed partial class MapSurface
 
 public partial class PlacesView
 {
+    private sealed record MapChoice(string? Id, string Name);
+    private const string Earth = "earth";
+    private const string Install = "install";
+    private string? basemapId;
+    private bool settingBasemap;
+
+    private void ClearTiles()
+    {
+        Cancel(ref viewJob);
+        Surface.Tiles = new Dictionary<(int, int, int), ImageSource>();
+        MapStatus.Text = "Natural Earth";
+        Surface.InvalidateVisual();
+    }
+
+    private void SetBasemap(string? id)
+    {
+        if (server == null) return;
+        var choices = new List<MapChoice> { new(null, "Automatic"), new(Earth, "Natural Earth") };
+        choices.AddRange(server.Maps.Installed.Select(p => new MapChoice(p.Id, $"{p.Name} · v{p.Version} · {p.Id[..6]}")));
+        var choice = choices.FirstOrDefault(c => c.Id == id) ?? choices[1];
+        choices.Add(new(Install, "Add offline map…"));
+        settingBasemap = true;
+        try
+        {
+            basemapId = choice.Id;
+            Basemap.ItemsSource = choices;
+            Basemap.SelectedItem = choice;
+            ClearTiles();
+        }
+        finally { settingBasemap = false; }
+    }
+
+    private void BasemapChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (settingBasemap || Basemap.SelectedItem is not MapChoice choice) return;
+        if (choice.Id == Install)
+        {
+            SetBasemap(basemapId);
+            ManageMaps();
+            return;
+        }
+        basemapId = choice.Id;
+        ClearTiles();
+        SavePreferences();
+        RefreshMap();
+    }
+
     internal void ManageMaps()
     {
         if (server == null) return;
-        new OfflineMapsWindow(server, (s, w, n, e) => Surface.Fit(new GeoBounds(s, w, n, e))) { Owner = Host }.ShowDialog();
-        Surface.Tiles = new Dictionary<(int, int, int), ImageSource>();
-        Surface.InvalidateVisual();
+        var window = new OfflineMapsWindow(server) { Owner = Host };
+        window.ShowDialog();
+        SetBasemap(window.Coverage?.Id ?? window.UpdatedId(basemapId));
+        if (window.Coverage is { } package)
+        {
+            var b = package.Bounds;
+            var fit = Surface.View.Fit(new GeoBounds(b[1], b[0], b[3], b[2]));
+            Surface.SetView(fit with { Zoom = Math.Clamp(fit.Zoom,package.MinZoom,package.MaxZoom) });
+        }
         Suggestions();
+        SavePreferences();
         RefreshMap();
     }
 
@@ -37,6 +91,8 @@ public partial class PlacesView
     {
         if (server == null) return;
         var maps = server.Maps;
+        var id = basemapId;
+        var sources = maps.Installed.Where(p => id == null || p.Id == id).ToArray();
         var previous = Surface.Tiles;
         var tiles = new Dictionary<(int, int, int), ImageSource>();
         var z = view.Zoom;
@@ -48,7 +104,11 @@ public partial class PlacesView
         var bottom = Math.Min(count - 1, (int)Math.Floor((view.Height - view.Top) / 256));
         try
         {
-            if (maps.Installed.Count != 0)
+            var detail = await Task.Run(() => AtlasDetail.Load(view, ct), ct);
+            if (ct.IsCancellationRequested) return;
+            Surface.Detail = detail;
+            Surface.InvalidateVisual();
+            if (sources.Length != 0)
                 await Task.Run(() =>
                 {
                     for (var y = top; y <= bottom; y++)
@@ -56,16 +116,16 @@ public partial class PlacesView
                     {
                         ct.ThrowIfCancellationRequested();
                         if (previous.TryGetValue((z, x, y), out var cached)) tiles[(z, x, y)] = cached;
-                        else if (maps.Tile(z, x, y) is byte[] data && FormatHelpers.DecodeBitmap(data) is { } bitmap)
+                        else if (maps.Tile(z, x, y, id) is byte[] data && FormatHelpers.DecodeBitmap(data) is { } bitmap)
                             tiles[(z, x, y)] = bitmap;
                     }
                 }, ct);
             if (ct.IsCancellationRequested) return;
             Surface.Tiles = tiles;
             Surface.InvalidateVisual();
-            var fallback = tiles.Count == 0 ? "Detailed offline map unavailable for this area. Import a regional map."
+            var fallback = id == Earth ? "Built-in map" : tiles.Count == 0 ? "For street detail, add an offline regional map for this area and zoom."
                 : tiles.Count < (right - left + 1) * (bottom - top + 1) ? "Regional map · partial coverage" : "Regional map";
-            MapStatus.Text = $"{fallback}  ·  Natural Earth  {maps.Attribution} {server.Places.Regions.Credit}";
+            MapStatus.Text = $"{fallback}  ·  Natural Earth  {string.Join(" · ", sources.Select(p => p.Attribution).Distinct())} {server.Places.Regions.Credit}";
         }
         catch (Exception) { if (!ct.IsCancellationRequested) MapStatus.Text = "Map package is damaged or unsupported."; }
     }

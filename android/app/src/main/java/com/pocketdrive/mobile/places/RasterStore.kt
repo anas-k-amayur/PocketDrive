@@ -1,6 +1,7 @@
 package com.pocketdrive.mobile.places
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -35,8 +36,41 @@ internal data class Region(val id: String, val name: String, val version: String
 internal class LowStorage: IOException()
 internal class DuplicateMap: IOException()
 
-internal class RasterStore(context: Context) {
+/** Selection is independent of the viewport and all media layers. Package names are not unique. */
+internal sealed class BaseMap(val key: String) {
+    object Automatic : BaseMap("auto")
+    object NaturalEarth : BaseMap("earth")
+    data class Package(val id: String) : BaseMap(id) {
+        init { require(id.matches(Regex("[a-f0-9]{64}"))) }
+    }
+
+    companion object {
+        fun from(key: String?): BaseMap = when (key) {
+            null, Automatic.key -> Automatic
+            NaturalEarth.key -> NaturalEarth
+            else -> runCatching { Package(key) }.getOrDefault(NaturalEarth)
+        }
+    }
+}
+
+internal class RasterStore(context: Context,
+    private val preferences: SharedPreferences = context.getSharedPreferences("map_files", Context.MODE_PRIVATE)) {
     private val root = File(context.filesDir,"atlas")
+    val selected: BaseMap get() = BaseMap.from(preferences.getString("baseMap",null))
+
+    fun select(value: BaseMap) = synchronized(lock) {
+        preferences.edit().putString("baseMap",value.key).apply()
+    }
+
+    // A missing explicit choice must never turn into a request for unrelated regions.
+    // Recheck under the installation lock in case the selection changed during a map query.
+    fun resolve(): BaseMap = synchronized(lock) {
+        val mode = selected
+        if (mode is BaseMap.Package && !file(mode.id).isFile) {
+            select(BaseMap.NaturalEarth)
+            BaseMap.NaturalEarth
+        } else mode
+    }
     private val cache = object: LruCache<String,Bitmap>(16*1024*1024) {
         override fun sizeOf(key: String,value: Bitmap) = value.allocationByteCount
     }
@@ -80,7 +114,13 @@ internal class RasterStore(context: Context) {
     }
     fun list() = root.listFiles().orEmpty().filter { it.extension=="mbtiles" }.sortedByDescending { it.lastModified() }
     fun describe(file: File) = inspect(file,file.nameWithoutExtension)
-    fun remove(f: File) { require(f.parentFile==root); check(f.delete()); cache.evictAll() }
+    fun remove(f: File) = synchronized(lock) {
+        require(f.parentFile==root)
+        check(f.delete())
+        if (selected.key == f.nameWithoutExtension) select(BaseMap.NaturalEarth)
+        preferences.edit().remove(f.name).apply()
+        cache.evictAll()
+    }
     private fun hash(f: File, check: () -> Unit): String {
         val digest = MessageDigest.getInstance("SHA-256")
         f.inputStream().use { input ->
@@ -120,7 +160,7 @@ internal class RasterStore(context: Context) {
             if (remote!=null && length!=target) throw EOFException()
             val id = hash(tmp,check)
             if (remote!=null && remote.id!=id) { tmp.delete(); throw IOException() }
-            inspect(tmp,id)
+            val region = inspect(tmp,id)
             check()
             synchronized(lock) {
                 if (file(id).exists() && old!=file(id)) { tmp.delete(); throw DuplicateMap() }
@@ -129,18 +169,34 @@ internal class RasterStore(context: Context) {
                     file(id).delete()
                     throw IOException()
                 }
+                if (old!=null && old!=file(id)) {
+                    if (selected.key==old.nameWithoutExtension) select(BaseMap.Package(id))
+                    preferences.edit().remove(old.name).apply()
+                }
+                preferences.edit().putString(file(id).name,region.name).apply()
                 cache.evictAll()
             }
         } finally { if (remote==null) tmp.delete() }
     }
     fun tiles(keys: List<AtlasView.Key>,signal: CancellationSignal): Pair<List<AtlasView.Tile>,String> {
+        signal.throwIfCanceled()
+        val sources = when (val mode = resolve()) {
+            BaseMap.Automatic -> list()
+            BaseMap.NaturalEarth -> return emptyList<AtlasView.Tile>() to ""
+            is BaseMap.Package -> listOf(file(mode.id))
+        }
         val credit = mutableListOf<String>()
         val found = mutableMapOf<AtlasView.Key,Bitmap>()
-        for (f in list()) {
+        for (f in sources) {
             if (found.size==keys.size) break
             signal.throwIfCanceled()
             try {
                 open(f).use { db ->
+                    val attribution = db.rawQuery("""SELECT value FROM metadata WHERE name='attribution'
+                        AND length(CAST(value AS blob)) BETWEEN 1 AND 1024 LIMIT 1""",null,signal).use {
+                        if (it.moveToFirst()) it.getString(0).trim() else ""
+                    }
+                    if (attribution.isEmpty()) return@use
                     val start = found.size
                     for (key in keys) {
                         signal.throwIfCanceled()
@@ -155,8 +211,7 @@ internal class RasterStore(context: Context) {
                         }
                         if (bmp!=null) found[key]=bmp
                     }
-                    if (found.size>start) db.rawQuery("SELECT value FROM metadata WHERE name='attribution' LIMIT 1",null)
-                        .use { if (it.moveToFirst()) credit.add(it.getString(0)) }
+                    if (found.size>start) credit.add(attribution)
                 }
             } catch (_: android.database.SQLException) { /* Missing or corrupt packages fall back to overview. */ }
         }

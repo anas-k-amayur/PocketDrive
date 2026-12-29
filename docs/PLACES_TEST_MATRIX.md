@@ -25,6 +25,15 @@ Run with disposable profiles, temporary destinations and synthetic media. Use se
 |19|100,000 synthetic locations in disposable profile|Measure warm time to interactive map and 20 small viewport queries. Pan rapidly, switch profile, open dense cluster.|Target about 2 s and under 200 ms respectively. No stale results, cross-profile images or unbounded grids.|Not run|Pending|
 |20|Fresh app data on test machines only, all external access disabled|Install packaged builds. Open Map before connecting or importing anything. Enable Places.|Bundled overview appears. No cloud prompt, unrequested GPS read or network fallback.|Not run|Pending|
 
+## Private base map follow-up
+
+| Preconditions | Steps | Expected | Actual | Status |
+|---|---|---|---|---|
+| Test installation with no map packages, internet disabled | Zoom in from the world view to levels 4–9, change theme, move across the date line. | More detailed land, towns, roads and water appear locally. Marker interactions still work. | Not run | Pending |
+| Windows with a small licensed local OSM XML extract | Build from XML, choose Show coverage, check the labels and compare a known street, park or building to the extract. | The source remains unchanged. The package is private, with OSM attribution. | Not run | Pending |
+| Two overlapping regional maps with different styling | Select each by name, pan rapidly, change to Natural Earth and restart. Repeat after a profile change and after deleting the selected file. | No stale tiles from a different package. Windows remembers the choice per profile. Removal returns to Natural Earth. | Not run | Pending |
+| PC and phone with local-only Wi-Fi | Share the generated package after reviewing rights. Download from PC on Android, disconnect, use Show coverage, then switch base maps. | Android displays the installed street tiles and credit. No third-party map, viewport or location requests. | Not run | Pending |
+
 ## Additional regression checks
 
 Try imported maps with malformed schema and dimensions, insufficient storage, revoked document access, user cancellation and identical contents. Verify unsharing and device revocation prevent subsequent requests. Test rotation, tablet layouts, dark theme, large text, screen readers, connection loss and privacy clearing during a query. Exercise same-content distinct assets, replacement at the same MediaStore key, missing files on a mounted disk, multiple destinations, changing folder assignment, offline geotag conflicts and upgrading a v3 installation. These remain pending.

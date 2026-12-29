@@ -1,6 +1,25 @@
 # Offline Maps
 
-The bundled overview shows Natural Earth countries. At high zoom its outlines can differ from detailed tiles. A blank patch outside package coverage is expected. No online tile fallback exists. Use **Settings → Offline Maps** or open Offline Maps inside Map.
+## Switch the base map
+
+Open **Map → Base map** on Windows or Android. The choice leaves photo filters and the viewport in place. Windows saves it per gallery profile. Android saves it locally for the app.
+
+* **Automatic** uses available regional packages over the built-in map.
+* **Natural Earth** uses only the bundled map. From zoom 4, the map shows more detailed country and administrative boundaries, lakes and populated places. Major roads appear at zoom 5, rivers at 6 and additional roads at 7. This generalized data is useful for orientation. It lacks neighborhood detail and can be inaccurate at high zoom.
+* Select an **installed package** to limit the overlay to that file. Uncovered areas and unsupported zoom levels show the bundled map. Removing the selected file returns the view to Natural Earth. A successful local replacement follows the new package identity.
+
+Use **Settings → Offline Maps** or **Add offline map** to install a region. Select **Show coverage** to center on an installed region at a supported zoom. There is no request to an external service for the visible area. Neither Google nor Bing is integrated.
+
+## Street maps from OpenStreetMap
+
+For a phone-only setup import a compatible raster MBTiles package using the next section. With Windows you can also make one locally from an existing OpenStreetMap XML extract.
+
+1. Obtain a small licensed **.osm** or **.osm.gz** file from storage you control, such as a USB drive. Use standard OSM XML with nodes before ways. The builder does not accept .osm.pbf, ZIP files or map website URLs. It makes no requests to a tile server. If you separately visit a website to request an extract, that website may learn the requested region. A pre-existing local extract avoids this disclosure.
+2. On Windows open **Offline Maps → Build street map from local OpenStreetMap XML**. Choose the file, review the tile count, zoom range and storage estimate, give the map a name and version, then choose **Build and install**. The PC draws PNG tiles locally. Only the resulting map is installed. It starts private.
+3. In the installed maps list select **Show coverage on map**. Zoom in within the listed range. Roads and streams appear where included, with additional names at zoom 14 and buildings at 15. The importer handles simple ways, some land and water features and place labels. It omits unsupported tags, relations, incomplete ways and missing tiles. It does not provide navigation or a complete street directory.
+4. To use it on the phone, follow **Download a map from a paired PC** below. Open **Base map** on the phone to choose it. No location-sync setting is required to receive a map. Only share a file if you have redistribution rights and the file contains no private edits.
+
+Use a town or neighborhood extract. The importer limits files to 128 MiB and XML to 128 Mi characters, 300,000 nodes, 800,000 references, 12,000 nodes per way, 60,000 displayed features and 1,800 tiles. The zoom range starts at 11 for line and place features, and reaches up to 17 when the rendering budget permits. Use a smaller extract for more detail. For larger areas use an externally prepared, licensed raster MBTiles package.
 
 ## Install an existing region
 

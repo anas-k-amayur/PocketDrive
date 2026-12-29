@@ -13,7 +13,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
 
-internal class MapPackages(a: Activity, private val panel: BackupPanel, private val changed: (Bounds?) -> Unit) : MapControls(a) {
+internal class MapPackages(a: Activity, private val panel: BackupPanel, private val changed: (Region?) -> Unit) : MapControls(a) {
     private val store = RasterStore(a)
     private val worker = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
@@ -66,8 +66,13 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
             }
         }
     }
-    fun show() {
+    val builtInOnly get() = store.selected == BaseMap.NaturalEarth
+
+    fun selectMap() = show(true)
+
+    fun show(select: Boolean = false) {
         task(block={
+            store.resolve()
             Boundaries.current(a)
             store.list().also { files ->
                 for (file in files) if (!prefs.contains(file.name)) {
@@ -77,6 +82,18 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
                 }
             }
         }) { files ->
+            if (select) {
+                val choices = listOf(BaseMap.Automatic,BaseMap.NaturalEarth) +
+                    files.map { BaseMap.Package(it.nameWithoutExtension) }
+                val labels = listOf(s(R.string.map_automatic),s(R.string.map_earth)) +
+                    files.map { prefs.getString(it.name,"").orEmpty()+" · "+it.name.take(6) }
+                val items = labels.mapIndexed { i,label -> if (store.selected == choices[i]) "✓ $label" else label }
+                choose(s(R.string.map_base),items+s(R.string.map_add_offline)) { i ->
+                    if (i == choices.size) show()
+                    else { store.select(choices[i]); changed(null) }
+                }
+                return@task
+            }
             choose(s(R.string.map_offline)+" · Natural Earth 5.1.2",
                 listOf(s(R.string.map_import_map),s(R.string.map_pc_maps),
                     s(R.string.map_wifi)+" · "+(if (prefs.getBoolean("wifi",true)) "✓" else "−"),
@@ -133,7 +150,7 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
             choose(r.summary()+"\n"+DateFormat.getDateInstance().format(Date(r.installed))+" · "+s(R.string.map_private_storage),
                 listOf(s(R.string.map_coverage),s(R.string.map_verify),s(R.string.map_update),s(R.string.map_export),s(R.string.map_delete))) {
                 when(it) {
-                    0 -> changed(r.bounds)
+                    0 -> { store.select(BaseMap.Package(r.id)); changed(r) }
                     1 -> task(block={ store.verify(r,::running) }) { ok ->
                         note(if (ok) s(R.string.map_verified) else s(R.string.map_damaged))
                     }

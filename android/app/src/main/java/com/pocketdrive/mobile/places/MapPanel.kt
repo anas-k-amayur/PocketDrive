@@ -28,8 +28,18 @@ internal class MapPanel(
         if (key=="result_version") { cached = null; refresh() }
     }
     init { prefs.registerOnSharedPreferenceChangeListener(changes) }
-    val packages = MapPackages(a, panel) { bounds ->
-        if (bounds != null) { open(); map.post { map.fit(bounds) } }
+    val packages = MapPackages(a, panel) { region ->
+        map.tiles = emptyList()
+        map.invalidate()
+        attribution.text = s(R.string.map_earth)
+        if (region != null) {
+            open()
+            map.post {
+                map.fit(region.bounds)
+                val level = map.zoom.coerceIn(region.min.toDouble(),region.max.toDouble())
+                if (level != map.zoom) map.zoomBy(level-map.zoom)
+            }
+        }
         refresh()
     }
     val ui = Handler(Looper.getMainLooper())
@@ -71,6 +81,7 @@ internal class MapPanel(
         attached = true
         val page = column()
         val controls = row(
+            action(s(R.string.map_base)) { packages.selectMap() },
             action(s(R.string.map_search)) { search() }, action(s(R.string.map_filters)) { filters() },
             action(s(R.string.map_browse)) { browse() }, action(s(R.string.map_photos)) { sheet(filter) },
             action(s(R.string.map_view)) { choose(s(R.string.map_tab),options(R.array.map_modes).toList()) {
@@ -182,6 +193,7 @@ internal class MapPanel(
         query = viewport.submit {
             try {
                 val world = World.countries(a)
+                val detail = AtlasDetail.load(a,region.bounds,z,cancel)
                 val regionalCredit = Boundaries.current(a).credit
                 val data = Places(a,panel.mapStore,current,cancel)
                 val clusters = data.markers(region,z,if (mode == 1) 24 else 74)
@@ -193,7 +205,7 @@ internal class MapPanel(
                 ui.post {
                     if (generation != id || !active || !attached) return@post
                     cached = saved ?: Summary(all,total,stats,SystemClock.elapsedRealtime())
-                    map.overview = world; map.tiles = tiles.first; map.markers = clusters
+                    map.overview = world; map.detail = detail; map.tiles = tiles.first; map.markers = clusters
                     map.images = emptyMap(); map.sequence = sequence
                     val count = clusters.sumOf { it.count }
                     status.text = when {
@@ -207,7 +219,7 @@ internal class MapPanel(
                     }
                     attribution.text = listOfNotNull(if (line) s(R.string.map_sequence) else null,
                         "Natural Earth",regionalCredit.ifEmpty { null },tiles.second.ifEmpty { null },
-                        if (tiles.first.size < keys.size) s(R.string.map_fallback) else null).joinToString(" · ")
+                        if (!packages.builtInOnly && tiles.first.size < keys.size) s(R.string.map_fallback) else null).joinToString(" · ")
                     map.invalidate()
                     if (index && stats.pending > 0) ui.postDelayed(progress,8000)
                     if (mode != 2) {

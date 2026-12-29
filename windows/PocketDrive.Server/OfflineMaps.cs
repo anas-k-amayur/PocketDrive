@@ -187,12 +187,12 @@ public sealed partial class OfflineMaps
             if (b[i+1] is 192 or 193 or 194) return U16(i+5) is 256 or 512 && U16(i+7)==U16(i+5);
         return false;
     }
-    public byte[]? Tile(int z, int x, int y)
+    public byte[]? Tile(int z, int x, int y, string? packageId = null)
     {
         if (z is < 0 or > 22 || y<0 || y>=1<<z) return null;
         foreach (var p in packages)
         {
-            if (z < p.MinZoom || z > p.MaxZoom) continue;
+            if ((packageId != null && p.Id != packageId) || z < p.MinZoom || z > p.MaxZoom) continue;
             try
             {
                 using var db = Open(PathOf(p.Id));

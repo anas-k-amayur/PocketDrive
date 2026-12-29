@@ -1,4 +1,8 @@
 <resources>
+    <string name="map_base">Base map</string>
+    <string name="map_automatic">Automatic · installed maps</string>
+    <string name="map_earth">Natural Earth</string>
+    <string name="map_add_offline">Add offline map · import or paired PC</string>
     <string name="map_regions">Regional place boundaries</string>
     <string name="map_region_replace">Import TSV and replace regional place names</string>
     <string name="map_region_remove">Remove regional place names</string>
@@ -30,7 +34,7 @@
     <string name="map_legend">Blue · low density → amber · high</string>
     <string name="map_badges">D device · ✓ both · B backup · ! offline · × missing · ± mixed</string>
     <string name="map_sequence">Approximate photo sequence (first 500)</string>
-    <string name="map_fallback">Detailed offline map unavailable for this area. Tap to import.</string>
+    <string name="map_fallback">For street detail, tap to add a regional map for this area and zoom.</string>
     <string name="map_explain">PocketDrive uses location information saved in your photos to display them on a private offline map. Location information is read from your photos and processed locally on your device. Enable indexing?</string>
     <string name="map_pause">Pause indexing · keep current data</string>
     <string name="map_rescan">Rescan changed photos</string>

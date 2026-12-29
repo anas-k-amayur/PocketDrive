@@ -87,7 +87,8 @@ public sealed partial class MapSurface : FrameworkElement
         var labels = new List<Rect>();
         var first = viewport.Scale >= ActualWidth ? (int)Math.Floor(-viewport.Left / viewport.Scale) : 0;
         var last = viewport.Scale >= ActualWidth ? (int)Math.Floor((ActualWidth - viewport.Left) / viewport.Scale) : 0;
-        for (var i = first; i <= last; i++)
+        var detailed = viewport.Zoom >= 4 && Detail.Count != 0;
+        for (var i = first; !detailed && i <= last; i++)
         {
             var x = viewport.Left + i * viewport.Scale;
             var transform = new Matrix(factor, 0, 0, factor, x, viewport.Top);
@@ -112,6 +113,7 @@ public sealed partial class MapSurface : FrameworkElement
                 labels.Add(box);
             }
         }
+        if (detailed) DrawDetail(dc, clip, land);
         DrawTiles(dc);
         DrawPhotos(dc);
         if (selection is Rect rect)

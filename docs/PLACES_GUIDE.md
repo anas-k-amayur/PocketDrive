@@ -10,6 +10,7 @@ On **Android**, open **Map** between Albums and Backup. Enable private indexing,
 
 ## Explore
 
+* Choose **Base map** for automatic regional coverage, the built-in Natural Earth layers or one installed package. For street detail, [build a map from a local OpenStreetMap file](OFFLINE_MAPS.md#street-maps-from-openstreetmap) on Windows or import compatible raster MBTiles. **Show coverage** selects and centers an installed map.
 * Drag to pan. Use the mouse wheel, pinch, double tap on Android or ± controls. Fit zooms to matching photos. Return to World or Reset to see the overview. The map uses latitude and longitude in that order for point entry.
 * Select a marker to browse the matching rectangle. Zoom in to separate nearby points. Photos with identical coordinates stay together. Windows supports Shift-drag. On Android choose Draw area then drag, or choose Visible area. Use the sheet to page through dense groups.
 * Android badges show D for local, ✓ for local and backed up, B for backup only, ! for offline, × for missing and ± for mixed. Windows shows ✓ for available, × for multiple available, – for offline, ! for missing and ± for mixed. Availability is the latest known state and can change between selecting and opening.

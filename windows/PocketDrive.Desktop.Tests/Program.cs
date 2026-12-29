@@ -56,7 +56,14 @@ internal static class Program
             return pixels;
         }
         var world = Render();
+        var initial = map.View;
         Check(world.Distinct().Count() > 10, "local country rendering");
+        var close = new Viewport(10,76.3,8,800,600);
+        map.Detail = AtlasDetail.Load(close,default);
+        Check(map.Detail.Any(d => d.Cell.Shapes[6].Bounds.Width > 0 && d.Cell.Labels.Count > 0), "Built-in roads and towns");
+        map.SetView(close);
+        Check(Render().Distinct().Count() > 30, "Regional geography rendering");
+        map.SetView(initial);
         map.ShowPins([new PlaceCluster(new GeoBounds(), 0, 0, Guid.NewGuid(), 3, 1, 1, 1, 0, 0, 0)]);
         var markers = Render();
         Check(!markers.SequenceEqual(world), "draw mixed cluster");
@@ -78,6 +85,7 @@ internal static class Program
         try
         {
             await using var server = await PhaseZeroServer.StartAsync(root.FullName, IPAddress.Loopback, 0);
+            if (!benchmark) await OsmRegression.Run(server.Maps, root.FullName);
             var first = server.CreateProfile("First");
             var second = server.CreateProfile("Second");
             var folder = server.CreateFolder(first.ProfileId, "Synthetic");
@@ -128,13 +136,16 @@ internal static class Program
                 Check(places.Status.Text.Contains(expected), "Synthetic profile query failed. " + places.Status.Text);
             }
             await Select(first, $"{size:N0} matching");
+            places.Basemap.SelectedIndex = 1;
             places.Browse.SelectedIndex = 1;
             await Task.Delay(400);
             Check(places.Sheet.IsVisible, "Photos panel");
             await Select(second, "No photos");
+            Check(places.Basemap.SelectedIndex == 0, "Profile inherited another profile's basemap");
             Check(!places.Sheet.IsVisible && places.Cards.Children.Count == 0, "Photos cleared between profiles");
             var warm = Stopwatch.StartNew();
             await Select(first, $"{size:N0} matching");
+            Check(places.Basemap.SelectedIndex == 1, "Base map selection was lost on profile switch");
             if (benchmark) Console.WriteLine($"100k warm profile selection to WPF map counts {warm.ElapsedMilliseconds} ms");
             places.Detach();
             window.Close();

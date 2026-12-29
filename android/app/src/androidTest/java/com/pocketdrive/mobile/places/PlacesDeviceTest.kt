@@ -96,6 +96,8 @@ class PlacesDeviceTest {
             assertEquals("India",World.countryAt(testContext,13.0,77.0))
             assertNotNull(World.cityAt(testContext,10.017,76.222))
             assertEquals(177,countries.size)
+            val regional = AtlasDetail.load(testContext,Bounds(9.0,75.0,11.0,77.0),8.0,CancellationSignal())
+            assertTrue(regional.any { !it.cell.shapes[6].isEmpty && it.cell.names.isNotEmpty() })
             val bytes = ByteArrayOutputStream().apply {
                 val raster = Bitmap.createBitmap(256,256,Bitmap.Config.ARGB_8888)
                 raster.eraseColor(Color.RED)
@@ -110,7 +112,7 @@ class PlacesDeviceTest {
                     tile_data BLOB,PRIMARY KEY(zoom_level,tile_column,tile_row))""")
                 db.execSQL("INSERT INTO tiles VALUES(1,1,1,?)",arrayOf(bytes))
             }
-            val store = RasterStore(testContext)
+            val store = RasterStore(testContext,app.getSharedPreferences(temp.name,0))
             input.inputStream().use { store.install(it,null,false,null,{},{}) }
             val installed = store.list().single()
             val r = store.describe(installed)
@@ -120,6 +122,14 @@ class PlacesDeviceTest {
             assertEquals("Synthetic fixture",credit)
             assertEquals(keys.first(),tiles.single().key)
             assertEquals(Color.RED,tiles.single().image.getPixel(0,0))
+            store.select(BaseMap.NaturalEarth)
+            assertTrue(store.tiles(keys,CancellationSignal()).first.isEmpty())
+            store.select(BaseMap.Package(r.id))
+            assertEquals(Color.RED,store.tiles(keys,CancellationSignal()).first.single().image.getPixel(0,0))
+            store.select(BaseMap.Package("0".repeat(64)))
+            assertTrue(store.tiles(keys,CancellationSignal()).first.isEmpty())
+            assertEquals(BaseMap.NaturalEarth,store.selected)
+            store.select(BaseMap.Package(r.id))
             val failed = runCatching {
                 byteArrayOf(1,2,3).inputStream().use { store.install(it,null,false,installed,{},{}) }
             }
@@ -139,11 +149,18 @@ class PlacesDeviceTest {
                 val colors = mutableSetOf<Int>()
                 for (x in 0..511 step 4) for (y in 0..511 step 4) colors.add(image.getPixel(x,y))
                 assertTrue(colors.size>1)
+                map.detail = regional
+                map.fit(Bounds(9.0,75.0,11.0,77.0))
+                map.draw(Canvas(image))
+                colors.clear()
+                for (x in 0..511 step 4) for (y in 0..511 step 4) colors.add(image.getPixel(x,y))
+                assertTrue(colors.size > 8)
             }
             assertTrue(runCatching {
                 input.inputStream().use { store.install(it,r,false,null,{},{}) }
             }.exceptionOrNull() is DuplicateMap)
             store.remove(installed)
+            assertEquals(BaseMap.NaturalEarth,store.selected)
             assertTrue(store.list().isEmpty())
             val sourceBytes = input.readBytes()
             val half = sourceBytes.size / 2
@@ -162,7 +179,7 @@ class PlacesDeviceTest {
             }.exceptionOrNull() is java.io.IOException)
             assertFalse(store.partial(r).exists())
             assertTrue(store.list().isEmpty())
-        } finally { temp.deleteRecursively() }
+        } finally { app.deleteSharedPreferences(temp.name); temp.deleteRecursively() }
     }
 
     @Test fun nativePermissionFilteredClusters() {

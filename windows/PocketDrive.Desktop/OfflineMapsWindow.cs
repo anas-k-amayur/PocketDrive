@@ -11,15 +11,21 @@ public sealed class OfflineMapsWindow : Window
     private readonly PlacesService places;
     private readonly StackPanel list = new();
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(6) };
-    private readonly Action<double,double,double,double> show;
+    internal MapPackage? Coverage { get; private set; }
+    private readonly Dictionary<string,string> replacements = new();
+
+    internal string? UpdatedId(string? selected)
+    {
+        if (selected == null) return null;
+        return replacements.GetValueOrDefault(selected, selected);
+    }
     private CancellationTokenSource? running;
     private readonly Button cancel;
 
-    public OfflineMapsWindow(PhaseZeroServer server, Action<double,double,double,double> showCoverage)
+    public OfflineMapsWindow(PhaseZeroServer server)
     {
         maps = server.Maps;
         places = server.Places;
-        show = showCoverage;
         Title = "PocketDrive  ·  Offline Maps";
         Width = 580; Height = 600;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -46,7 +52,15 @@ public sealed class OfflineMapsWindow : Window
         list.Children.Clear();
         list.Children.Add(new TextBlock { Text = "Offline Maps", FontSize = 24, FontWeight = FontWeights.SemiBold });
         list.Children.Add(new TextBlock { Text = "World overview  ·  Natural Earth 5.1.2\nImport a flat raster MBTiles file with bounds and attribution. Install only maps from trusted providers. Shared maps are available to all paired devices.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(5,10,5,10) });
+        list.Children.Add(ActionButton("Build street map from local OpenStreetMap XML…", () =>
+            Run(token => OfflineOsmBuilder.InstallAsync(this, maps, token, message => status.Text = message))));
         list.Children.Add(ActionButton("Import MBTiles…", () => Import(null)));
+        if (maps.Installed.Count == 0)
+            list.Children.Add(new TextBlock
+            {
+                Text = "For more detail, import a licensed regional map from this PC or a USB drive. To use it on a phone, confirm sharing rights here, then choose this paired PC in Offline Maps on Android.",
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(5)
+            });
         list.Children.Add(ActionButton("Build from a local XYZ tile folder…", BuildRegion));
         list.Children.Add(ActionButton("Import regional place boundaries…", () =>
         {
@@ -68,7 +82,7 @@ public sealed class OfflineMapsWindow : Window
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(6,22,6,6) });
             var row = new WrapPanel();
             list.Children.Add(row);
-            row.Children.Add(ActionButton("Coverage", () => { show(b[1],b[0],b[3],b[2]); Close(); }));
+            row.Children.Add(ActionButton("Show coverage on map", () => { Coverage = p; Close(); }));
             row.Children.Add(ActionButton("Verify", () => Run(async token =>
                 await maps.Verify(p, token) ? "SHA-256 verified." : "Checksum mismatch. Replace this package.")));
             row.Children.Add(ActionButton("Update…", () => Import(p)));
@@ -126,7 +140,13 @@ public sealed class OfflineMapsWindow : Window
         Run(async token =>
         {
             var progress = new Progress<double>(v => status.Text = $"Importing {v:P0}");
-            await maps.Import(file, token, progress, old?.Id);
+            var installed = await maps.Import(file, token, progress, old?.Id);
+            if (old != null)
+            {
+                foreach (var key in replacements.Keys.Where(k => replacements[k] == old.Id).ToArray())
+                    replacements[key] = installed.Id;
+                replacements[old.Id] = installed.Id;
+            }
             return "Map installed.";
         });
     }
@@ -142,6 +162,7 @@ public sealed class OfflineMapsWindow : Window
         catch (Exception e)
         {
             status.Text = e.Message is "Map already installed." or "Not enough storage for this offline map."
+                or "Choose a smaller OpenStreetMap extract." or "No supported map features were found."
                 ? e.Message : "Map package is damaged, inaccessible or unsupported.";
         }
         finally { running = null; list.IsEnabled = true; Refresh(); }

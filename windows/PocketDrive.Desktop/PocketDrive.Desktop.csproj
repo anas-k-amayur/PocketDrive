@@ -17,6 +17,7 @@
     <Using Remove="System.Drawing" />
     <Using Remove="System.Windows.Forms" />
     <Resource Include="PocketDrive.ico" />
+    <EmbeddedResource Include="../../android/app/src/main/assets/detail.atlas" LogicalName="detail.atlas" />
     <PackageReference Include="QRCoder" Version="1.10.0" />
     <ProjectReference Include="../PocketDrive.Connectivity/PocketDrive.Connectivity.csproj" />
     <ProjectReference Include="../PocketDrive.Server/PocketDrive.Server.csproj" />

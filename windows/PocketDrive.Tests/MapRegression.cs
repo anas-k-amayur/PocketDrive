@@ -100,6 +100,8 @@ internal static class MapRegression
             "Map verification or coverage failed.");
         Check(maps.Tile(1,1,0)!.SequenceEqual(tile) && maps.Tile(1,-1,0)!.SequenceEqual(tile)
             && maps.Tile(1,1,1)==null && maps.Tile(22,1,1)==null,"XYZ-to-TMS row conversion, wrapping or fallback failed.");
+        Check(maps.Tile(1,1,0,pkg.Id)!.SequenceEqual(tile) && maps.Tile(1,1,0,"earth")==null &&
+            maps.Tile(1,1,0,new string('a',64))==null,"Explicit basemap leaked tiles from another package.");
         var content=Catalog+"/"+pkg.Id+"/content";
         Check((await client.GetAsync(content)).StatusCode==HttpStatusCode.NotFound,"Private map shared.");
         maps.Share(pkg.Id,true);

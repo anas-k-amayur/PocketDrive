@@ -23,6 +23,9 @@
             <Button Content="Privacy" Click="PrivacyClick" ToolTip="Photo Locations and indexing"/>
         </WrapPanel>
         <WrapPanel DockPanel.Dock="Top">
+            <TextBlock Text="Base map" VerticalAlignment="Center" Margin="0,0,5,5"/>
+            <ComboBox x:Name="Basemap" Width="164" DisplayMemberPath="Name" AutomationProperties.Name="Base map"
+                      ToolTip="Choose installed maps or the built-in offline map" SelectionChanged="BasemapChanged"/>
             <ComboBox x:Name="Mode" Width="112" AutomationProperties.Name="Map mode" SelectionChanged="ModeChanged">
                 <ComboBoxItem Content="Clusters"/>
                 <ComboBoxItem Content="Markers"/>
@@ -58,7 +61,7 @@
                 <Border Background="#EEFFFFFF" VerticalAlignment="Bottom" Padding="6,4">
                     <StackPanel>
                         <TextBlock x:Name="Legend" FontSize="11"/>
-                        <TextBlock x:Name="MapStatus" FontSize="11" Style="{StaticResource SubtleText}"/>
+                        <TextBlock x:Name="MapStatus" TextWrapping="Wrap" FontSize="11" Style="{StaticResource SubtleText}"/>
                     </StackPanel>
                 </Border>
             </Grid>
