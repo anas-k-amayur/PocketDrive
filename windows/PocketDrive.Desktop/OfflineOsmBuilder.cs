@@ -16,7 +16,10 @@ internal static partial class OfflineOsmBuilder
     internal enum Kind { Park, Lake, Stream, Building, Street, Main, Place }
     internal sealed record Feature(Kind Type, Point[] Nodes, string? Name);
     internal readonly record struct Key(int Z, int X, int Y);
-    internal sealed record Plan(Dictionary<Key,List<Feature>> Tiles, int MaxZoom);
+    internal sealed record Plan(Dictionary<Key,List<Feature>> Tiles, int MaxZoom)
+    {
+        public int MinZoom => Tiles.Keys.Min(k => k.Z);
+    }
     private static InvalidDataException Oversize() => new("Choose a smaller OpenStreetMap extract.");
 
     internal static async Task<string> InstallAsync(Window owner, OfflineMaps maps, CancellationToken token, Action<string> report)
@@ -28,7 +31,7 @@ internal static partial class OfflineOsmBuilder
         var plan = await Task.Run(() => Prepare(path, token),token);
         token.ThrowIfCancellationRequested();
         var form = new MapForm(owner,"Build an offline street map");
-        form.Label($"Create up to {plan.Tiles.Count:N0} tiles at zoom 11–{plan.MaxZoom} on this PC. Allow about {32 + (plan.Tiles.Count + 1) / 2:N0} MiB of free space for rendering and installation. Incomplete ways and relations are omitted.");
+        form.Label($"Create up to {plan.Tiles.Count:N0} tiles at zoom {plan.MinZoom}–{plan.MaxZoom} on this PC. Allow about {32 + (plan.Tiles.Count + 1) / 2:N0} MiB of free space for rendering and installation. Incomplete ways and relations are omitted.");
         form.Label("Use a licensed OpenStreetMap extract. Do not include private edits. Sharing is off until you explicitly allow it.");
         var name = form.Input("Map name","OpenStreetMap");
         name.MaxLength = 100;

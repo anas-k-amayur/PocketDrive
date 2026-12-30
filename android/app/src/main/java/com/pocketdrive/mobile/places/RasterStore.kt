@@ -34,6 +34,11 @@ internal data class Region(val id: String, val name: String, val version: String
 }
 
 internal class LowStorage: IOException()
+
+// Count immediately writable space. Do not ask Android to evict caches to make room for a map.
+internal fun File.requireMapSpace(bytes: Long) {
+    if (usableSpace < bytes) throw LowStorage()
+}
 internal class DuplicateMap: IOException()
 
 /** Selection is independent of the viewport and all media layers. Package names are not unique. */
@@ -136,20 +141,20 @@ internal class RasterStore(context: Context,
     }
     fun verify(r: Region, check: () -> Unit) = hash(file(r.id),check)==r.id
     fun install(input: InputStream, remote: Region?, resume: Boolean, old: File?,
-                check: () -> Unit, progress: (Long) -> Unit) {
+                check: () -> Unit, progress: (Long) -> Unit): Region {
         root.mkdirs()
         val tmp = if (remote==null) File.createTempFile("local",".part",root) else partial(remote)
         try {
             val target = remote?.size ?: Region.MAX_SIZE
             var length = if (resume) tmp.length() else 0L
-            if (remote!=null && root.usableSpace < target-length+16777216) throw LowStorage()
+            if (remote!=null) root.requireMapSpace(target-length+16777216)
             FileOutputStream(tmp,resume).use { output ->
                 val buffer = ByteArray(262144)
                 while (true) {
                     check()
                     val n = input.read(buffer)
                     if (n<0) break
-                    if (root.usableSpace < n+16777216) throw LowStorage()
+                    root.requireMapSpace(n+16777216L)
                     length += n
                     require(length<=target)
                     output.write(buffer,0,n)
@@ -176,8 +181,54 @@ internal class RasterStore(context: Context,
                 preferences.edit().putString(file(id).name,region.name).apply()
                 cache.evictAll()
             }
+            return region
         } finally { if (remote==null) tmp.delete() }
     }
+    private class Reader(val db: SQLiteDatabase, val credit: String, bounds: List<Double>) {
+        private val west = Mercator.x(bounds[0])
+        private val south = Mercator.y(bounds[1])
+        private val east = Mercator.x(bounds[2])
+        private val north = Mercator.y(bounds[3])
+
+        fun covers(key: AtlasView.Key): Boolean {
+            val n = 1 shl key.z
+            val x = Math.floorMod(key.x,n)
+            // A shared edge is not coverage. Allow for projection roundoff at z22.
+            val epsilon = 1e-7
+            return x + 1 > west * n + epsilon && x < east * n - epsilon &&
+                key.y + 1 > north * n + epsilon && key.y < south * n - epsilon
+        }
+    }
+
+    private fun reader(source: File, signal: CancellationSignal): Reader? {
+        val db = open(source)
+        try {
+            db.execSQL("PRAGMA trusted_schema=OFF")
+            val meta = db.rawQuery("""SELECT name,value FROM metadata WHERE name IN ('attribution','bounds')
+                AND length(CAST(value AS blob)) BETWEEN 1 AND 1024 LIMIT 256""",null,signal)
+                .rows { getString(0) to getString(1).trim() }.toMap()
+            val credit = meta["attribution"].orEmpty()
+            val bounds = meta["bounds"]?.split(',')?.mapNotNull { it.toDoubleOrNull() }
+            if (credit.isNotEmpty() && bounds?.size == 4) return Reader(db,credit,bounds)
+            db.close()
+            return null
+        } catch (e: Exception) {
+            db.close()
+            throw e
+        }
+    }
+
+    private fun readTile(source: File, db: SQLiteDatabase, key: AtlasView.Key, signal: CancellationSignal): Bitmap? {
+        val (z, x, y) = key
+        val cacheKey = "${source.name}/$z/$x/$y"
+        cache.get(cacheKey)?.let { return it }
+        return db.rawQuery("""SELECT tile_data FROM tiles WHERE zoom_level=?
+            AND tile_column=? AND tile_row=? AND length(tile_data)<=1048576 LIMIT 1""",
+            arrayOf("$z","$x",Mercator.tms(z,y).toString()),signal).use {
+            if (it.moveToFirst()) decode(it.getBlob(0))?.also { b -> cache.put(cacheKey,b) } else null
+        }
+    }
+
     fun tiles(keys: List<AtlasView.Key>,signal: CancellationSignal): Pair<List<AtlasView.Tile>,String> {
         signal.throwIfCanceled()
         val sources = when (val mode = resolve()) {
@@ -185,37 +236,57 @@ internal class RasterStore(context: Context,
             BaseMap.NaturalEarth -> return emptyList<AtlasView.Tile>() to ""
             is BaseMap.Package -> listOf(file(mode.id))
         }
-        val credit = mutableListOf<String>()
-        val found = mutableMapOf<AtlasView.Key,Bitmap>()
-        for (f in sources) {
-            if (found.size==keys.size) break
-            signal.throwIfCanceled()
-            try {
-                open(f).use { db ->
-                    val attribution = db.rawQuery("""SELECT value FROM metadata WHERE name='attribution'
-                        AND length(CAST(value AS blob)) BETWEEN 1 AND 1024 LIMIT 1""",null,signal).use {
-                        if (it.moveToFirst()) it.getString(0).trim() else ""
-                    }
-                    if (attribution.isEmpty()) return@use
-                    val start = found.size
-                    for (key in keys) {
-                        signal.throwIfCanceled()
-                        if (key in found) continue
-                        val (z,x,y) = key
-                        val col = Math.floorMod(x,1 shl z)
-                        val k = "${f.name}/$z/$col/$y"
-                        val bmp = cache.get(k) ?: db.rawQuery("""SELECT tile_data FROM tiles WHERE zoom_level=?
-                            AND tile_column=? AND tile_row=? AND length(tile_data)<=1048576 LIMIT 1""",
-                            arrayOf("$z","$col",Mercator.tms(z,y).toString()),signal).use {
-                            if (it.moveToFirst()) decode(it.getBlob(0))?.also { b -> cache.put(k,b) } else null
-                        }
-                        if (bmp!=null) found[key]=bmp
-                    }
-                    if (found.size>start) credit.add(attribution)
+        val pending = keys.take(64).filter { it.z in 0..22 && it.y in 0 until (1 shl it.z) }.toMutableSet()
+        val credits = linkedSetOf<String>()
+        val found = mutableMapOf<AtlasView.Key,AtlasView.Tile>()
+        val readers = LinkedHashMap<File,Reader>(8, .75f, true)
+        val unavailable = mutableSetOf<File>()
+        try {
+            // Finish exact matches across all selected packages before trying
+            // coarser parents. Group siblings and wrapped copies before reading.
+            for (levels in 0..5) {
+                signal.throwIfCanceled()
+                if (pending.none { it.z >= levels }) break
+                val groups = pending.filter { it.z >= levels }.groupBy {
+                    val z = it.z - levels
+                    AtlasView.Key(z, Math.floorMod(it.x shr levels, 1 shl z), it.y shr levels)
                 }
-            } catch (_: android.database.SQLException) { /* Missing or corrupt packages fall back to overview. */ }
+                for (source in sources) {
+                    if (pending.isEmpty()) break
+                    signal.throwIfCanceled()
+                    if (source in unavailable) continue
+                    try {
+                        // Share each connection across levels while bounding the
+                        // number of open files for very large map collections.
+                        val opened = readers[source] ?: run {
+                            if (readers.size >= 8) readers.remove(readers.keys.first())?.db?.close()
+                            reader(source, signal)?.also { readers[source] = it }
+                        }
+                        if (opened == null) { unavailable.add(source); continue }
+                        for ((parent, children) in groups) {
+                            // A parent can span a much larger area than the street extract.
+                            // Leave uncovered siblings available for the next package or the atlas.
+                            val targets = children.filter { it in pending && (levels == 0 || opened.covers(it)) }
+                            if (targets.isEmpty()) continue
+                            signal.throwIfCanceled()
+                            val image = readTile(source, opened.db, parent, signal) ?: continue
+                            for (child in targets) {
+                                pending.remove(child)
+                                found[child] = AtlasView.Tile(child, image, levels)
+                            }
+                            credits.add(opened.credit)
+                        }
+                    } catch (_: android.database.SQLException) {
+                        readers.remove(source)?.db?.close()
+                        unavailable.add(source)
+                    }
+                }
+            }
+            signal.throwIfCanceled()
+            return found.values.toList() to credits.joinToString(" · ")
+        } finally {
+            readers.values.forEach { it.db.close() }
         }
-        return found.map { AtlasView.Tile(it.key,it.value) } to credit.distinct().joinToString(" · ")
     }
     companion object { private val lock = Any() }
 }

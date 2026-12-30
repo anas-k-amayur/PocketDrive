@@ -42,7 +42,17 @@ internal class AtlasView(context: Context) : View(context) {
     var images = emptyMap<Long, Bitmap>()
     var sequence = emptyList<Point>()
     data class Key(val z: Int, val x: Int, val y: Int)
-    data class Tile(val key: Key, val image: Bitmap)
+    data class Tile(val key: Key, val image: Bitmap, val levels: Int = 0) {
+        // Keep the parent bitmap shared by siblings. A source rectangle costs
+        // much less than allocating and scaling a separate bitmap per child.
+        val crop: Rect? = if (levels == 0) null else {
+            val mask = (1 shl levels) - 1
+            val side = image.width shr levels
+            val left = (key.x and mask) * side
+            val top = (key.y and mask) * side
+            Rect(left, top, left + side, top + side)
+        }
+    }
     private fun screenX(x: Double) = ((x - cx) * size + width / 2).toFloat()
     private fun screenY(y: Double) = ((y - cy) * size + height / 2).toFloat()
     private fun px(p: Point): Float {
@@ -179,10 +189,11 @@ internal class AtlasView(context: Context) : View(context) {
                 c.drawText(country.name, (left+right)/2, (top+bottom)/2, pen)
         }
         pen.alpha = 255
-        for ((key, image) in tiles) {
+        for (tile in tiles) {
+            val key = tile.key
             val n = (1 shl key.z).toDouble()
             target.set(screenX(key.x/n), screenY(key.y/n),screenX((key.x+1)/n),screenY((key.y+1)/n))
-            c.drawBitmap(image, null, target, pen)
+            c.drawBitmap(tile.image, tile.crop, target, pen)
         }
         pen.strokeWidth = 2 * density; pen.color = colors.accent
         sequence.zipWithNext { a, b ->

@@ -63,7 +63,7 @@ public sealed partial class OfflineMaps
     }
 
     public async Task<MapPackage> BuildRegion(string root, RegionSource expected, string name, string version,
-        string attribution, CancellationToken token, IProgress<double>? progress = null)
+        string attribution, CancellationToken token, IProgress<double>? progress = null, int? boundsZoom = null)
     {
         if (new[] { name, version, attribution }.Any(value => string.IsNullOrWhiteSpace(value)
             || value.Length > 240 || value.Any(char.IsControl))) throw new InvalidDataException();
@@ -116,13 +116,19 @@ public sealed partial class OfflineMaps
                     cmd.ExecuteNonQuery();
                     min = Math.Min(min, item.Z);
                     max = Math.Max(max, item.Z);
-                    left = Math.Min(left, item.X / (double)span);
-                    right = Math.Max(right, (item.X + 1d) / span);
-                    top = Math.Min(top, item.Y / (double)span);
-                    bottom = Math.Max(bottom, (item.Y + 1d) / span);
+                    // Independent XYZ layers may cover different areas. OSM renders
+                    // the same extract repeatedly and selects its most detailed level.
+                    if (boundsZoom == null || item.Z == boundsZoom)
+                    {
+                        left = Math.Min(left, item.X / (double)span);
+                        right = Math.Max(right, (item.X + 1d) / span);
+                        top = Math.Min(top, item.Y / (double)span);
+                        bottom = Math.Max(bottom, (item.Y + 1d) / span);
+                    }
                     if (count % 32 == 0) progress?.Report(count / (double)expected.Tiles);
                 }
-                if (count == 0 || count != expected.Tiles || size != expected.Bytes) throw new InvalidDataException();
+                if (count == 0 || count != expected.Tiles || size != expected.Bytes || left >= right || top >= bottom)
+                    throw new InvalidDataException();
                 static double Lat(double y) => Math.Atan(Math.Sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
                 var bounds = FormattableString.Invariant($"{left * 360 - 180},{Lat(bottom)},{right * 360 - 180},{Lat(top)}");
                 cmd.Parameters.Clear();

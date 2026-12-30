@@ -12,7 +12,7 @@ internal static class MapRegression
     private const string Catalog="/api/v1/maps/packages";
 
     // A 256x256 opaque, solid gray tile, generated from scan lines for each test.
-    private static byte[] Png()
+    private static byte[] Png(byte gray = 155)
     {
         var data=new MemoryStream();
         data.Write([137,80,78,71,13,10,26,10]);
@@ -38,7 +38,7 @@ internal static class MapRegression
         Chunk("IHDR"u8.ToArray(),[0,0,1,0,0,0,1,0,8,0,0,0,0]);
         var buffer=new MemoryStream();
         using (var z=new ZLibStream(buffer,CompressionLevel.Fastest,true))
-            for(int i=0;i<256;i++) z.Write([0,..Enumerable.Repeat((byte)155,256)]);
+            for(int i=0;i<256;i++) z.Write([0,..Enumerable.Repeat(gray,256)]);
         Chunk("IDAT"u8.ToArray(),buffer.ToArray());
         Chunk("IEND"u8.ToArray(),[]);
         return data.ToArray();
@@ -95,6 +95,27 @@ internal static class MapRegression
         if (source.Tiles!=1 || maps.Tile(2,3,1)?.SequenceEqual(tile)!=true ||
             generated.Bounds[0]!=90 || generated.Bounds[2]!=180 || generated.Shared)
             throw new Exception("XYZ to MBTiles conversion failed.");
+        var coarse = Png(53);
+        var fallback = Path.Combine(server.DataDirectory,"overzoom");
+        Directory.CreateDirectory(Path.Combine(fallback,"1","1"));
+        Directory.CreateDirectory(Path.Combine(fallback,"17","131071"));
+        File.WriteAllBytes(Path.Combine(fallback,"1","1","0.png"),coarse);
+        File.WriteAllBytes(Path.Combine(fallback,"17","131071","0.png"),coarse);
+        var newest = await maps.BuildRegion(fallback,maps.InspectRegion(fallback,default),"Overview","1","Fixture",default);
+        var mixed = maps.ReadTiles(2,[(3,1),(2,1)],null,default).ToArray();
+        Check(mixed.Length==2 && mixed[0].Levels==0 && mixed[0].Cells.Single()==(3,1) &&
+            mixed[0].Data.SequenceEqual(tile) && mixed[1].Levels==1 && mixed[1].Cells.Single()==(2,1) &&
+            mixed[1].Data.SequenceEqual(coarse),"Exact tile must precede magnified tiles across packages.");
+        var parent = maps.ReadTiles(2,[(3,1),(-1,1),(2,0)],newest.Id,default).Single();
+        Check(parent.Levels==1 && parent.Cells.Length==3 && parent.Data.SequenceEqual(coarse),
+            "Parent grouping, package isolation or world wrap failed.");
+        Check(!maps.ReadTiles(2,[(2,1)],generated.Id,default).Any() &&
+            !maps.ReadTiles(6,[(-1,32)],newest.Id,default).Any() &&
+            !maps.ReadTiles(7,[(-1,0)],newest.Id,default).Any(),"Overzoom leaked outside package, Y range or depth.");
+        var high = maps.ReadTiles(22,[(-1,31),((1<<22)-1,0)],newest.Id,default).Single();
+        Check(high.Levels==5 && high.Cells.Length==2 && high.Data.SequenceEqual(coarse) &&
+            !maps.ReadTiles(23,[(-1,0)],newest.Id,default).Any(),"Maximum zoom fallback or TMS parent failed.");
+        maps.Remove(newest.Id);
         maps.Remove(generated.Id);
         Check(await maps.Verify(pkg,default) && pkg.Id==hash && pkg.MinZoom==1 && pkg.MaxZoom==1,
             "Map verification or coverage failed.");

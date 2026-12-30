@@ -2,7 +2,7 @@
     <string name="map_base">Base map</string>
     <string name="map_automatic">Automatic · installed maps</string>
     <string name="map_earth">Natural Earth</string>
-    <string name="map_add_offline">Add offline map · import or paired PC</string>
+    <string name="map_add_offline">Add offline map · local file or paired PC</string>
     <string name="map_regions">Regional place boundaries</string>
     <string name="map_region_replace">Import TSV and replace regional place names</string>
     <string name="map_region_remove">Remove regional place names</string>
@@ -113,6 +113,16 @@
     <string name="map_low">Not enough storage for this offline map.</string>
     <string name="map_duplicate">This map is already installed.</string>
     <string name="map_damaged">Map package is damaged or unsupported, or the source is unavailable.</string>
+    <string name="map_magnified">Magnified tiles</string>
+    <string name="map_osm">Build from local OpenStreetMap XML</string>
+    <string name="map_osm_source">Choose a small .osm or .osm.gz file on this device. PocketDrive draws the map locally. For areas larger than a neighborhood, import a prepared raster MBTiles file. Only use data you have permission to use.</string>
+    <string name="map_osm_read">Reading OpenStreetMap on this device…</string>
+    <string name="map_osm_render">Drawing tile %1$d of %2$d…</string>
+    <string name="map_osm_name">Map name</string>
+    <string name="map_osm_version">Version</string>
+    <string name="map_osm_confirm">Build and open %1$s (%2$s)?\n\n%3$d tiles at zoom %4$d–%5$d. Allow %6$d MiB of free space. Keep PocketDrive open while it draws the map.\n\n© OpenStreetMap contributors · ODbL</string>
+    <string name="map_osm_large">Select a smaller neighborhood. The phone supports up to 24 MiB of XML, 60,000 nodes and 384 tiles. You can also build a larger map on the PC.</string>
+    <string name="map_osm_empty">No supported streets, waterways, parks, buildings or place labels found. Choose a complete, node-first OSM extract.</string>
     <string name="map_import_map">Import raster MBTiles</string>
     <string name="map_pc_maps">Download or resume from paired PC</string>
     <string name="map_wifi">Wi-Fi only</string>

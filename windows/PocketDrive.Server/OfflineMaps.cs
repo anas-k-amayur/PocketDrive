@@ -187,24 +187,77 @@ public sealed partial class OfflineMaps
             if (b[i+1] is 192 or 193 or 194) return U16(i+5) is 256 or 512 && U16(i+7)==U16(i+5);
         return false;
     }
-    public byte[]? Tile(int z, int x, int y, string? packageId = null)
+    public byte[]? Tile(int z, int x, int y, string? packageId = null) =>
+        ReadTiles(z, [(x,y)], packageId, default, magnify: false).FirstOrDefault()?.Data;
+
+    // One source image can cover many child cells. Preserve their unwrapped XYZ
+    // positions so WPF can crop each child without decoding the parent again.
+    public sealed record RasterTile(byte[] Data, int Levels, (int X, int Y)[] Cells);
+
+    private static IEnumerable<(int X, int Y)> WithinBounds(IEnumerable<(int X, int Y)> cells,
+        int zoom, double[] bounds)
     {
-        if (z is < 0 or > 22 || y<0 || y>=1<<z) return null;
-        foreach (var p in packages)
+        int span = 1 << zoom;
+        double Y(double lat) => (1 - Math.Asinh(Math.Tan(Math.Clamp(lat, -85.0511287798066, 85.0511287798066)
+            * Math.PI / 180)) / Math.PI) * span / 2;
+        double left = (bounds[0] + 180) * span / 360, right = (bounds[2] + 180) * span / 360;
+        double top = Y(bounds[3]), bottom = Y(bounds[1]);
+        // An inverse projection may round a shared edge just across a tile
+        // boundary. Require positive overlap beyond that tolerance in tile units.
+        const double epsilon = 1e-7;
+        foreach (var cell in cells)
         {
-            if ((packageId != null && p.Id != packageId) || z < p.MinZoom || z > p.MaxZoom) continue;
-            try
+            int x = cell.X & (span - 1);
+            if (x + 1 > left + epsilon && x < right - epsilon &&
+                cell.Y + 1 > top + epsilon && cell.Y < bottom - epsilon)
+                yield return cell;
+        }
+    }
+
+    public IEnumerable<RasterTile> ReadTiles(int zoom, IEnumerable<(int X, int Y)> cells,
+        string? packageId, CancellationToken token, bool magnify = true)
+    {
+        if (zoom is < 0 or > 22) yield break;
+        var pending = cells.Where(c => c.Y >= 0 && c.Y < (1 << zoom)).Take(180).ToHashSet();
+        var sources = packages.Where(p => packageId == null || packageId == p.Id).ToArray();
+        // Exhaust the current resolution across all eligible sources before
+        // considering the next parent. Never mix in an unselected package.
+        for (int levels = 0; levels <= (magnify ? Math.Min(zoom, 5) : 0) && pending.Count != 0; levels++)
+        {
+            var z = zoom - levels;
+            int max = (1 << z) - 1;
+            foreach (var package in sources)
             {
-                using var db = Open(PathOf(p.Id));
+                token.ThrowIfCancellationRequested();
+                if (pending.Count == 0) yield break;
+                if (z < package.MinZoom || z > package.MaxZoom) continue;
+                // Parent tiles can extend far beyond a small extract. Check
+                // each child independently, leaving others for later packages.
+                var targets = levels == 0 ? pending : WithinBounds(pending, zoom, package.Bounds);
+                var groups = targets.ToLookup(c => (X: (c.X >> levels) & max, Y: c.Y >> levels));
+                if (groups.Count == 0) continue;
+                SqliteConnection connection;
+                try { connection = Open(PathOf(package.Id)); }
+                catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException) { continue; }
+                using var db = connection;
                 using var cmd = db.CreateCommand();
                 cmd.CommandText = "SELECT tile_data FROM tiles WHERE zoom_level=$z AND tile_column=$x AND tile_row=$y AND length(tile_data)<=1048576 LIMIT 1";
                 cmd.Parameters.AddWithValue("$z", z);
-                cmd.Parameters.AddWithValue("$x", x & ((1<<z)-1));
-                cmd.Parameters.AddWithValue("$y", (1<<z)-1-y);
-                if (cmd.ExecuteScalar() is byte[] b && Raster(b)) return b;
+                var x = cmd.Parameters.Add("$x", SqliteType.Integer);
+                var y = cmd.Parameters.Add("$y", SqliteType.Integer);
+                foreach (var group in groups)
+                {
+                    token.ThrowIfCancellationRequested();
+                    x.Value = group.Key.X;
+                    y.Value = max - group.Key.Y; // XYZ to TMS, after choosing the parent.
+                    byte[]? bytes;
+                    try { bytes = cmd.ExecuteScalar() as byte[]; }
+                    catch (SqliteException) { break; }
+                    if (bytes == null || !Raster(bytes)) continue;
+                    pending.ExceptWith(group);
+                    yield return new RasterTile(bytes, levels, group.ToArray());
+                }
             }
-            catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException) { }
         }
-        return null;
     }
 }

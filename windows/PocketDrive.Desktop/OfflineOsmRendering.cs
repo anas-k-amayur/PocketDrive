@@ -44,7 +44,8 @@ internal static partial class OfflineOsmBuilder
             token.ThrowIfCancellationRequested();
             var source=maps.InspectRegion(staging.FullName,token);
             progress?.Report(.95);
-            return await maps.BuildRegion(staging.FullName,source,name,version,Credit,token).ConfigureAwait(false);
+            return await maps.BuildRegion(staging.FullName,source,name,version,Credit,token,
+                boundsZoom: plan.MaxZoom).ConfigureAwait(false);
         }
         finally { staging.Delete(recursive:true); }
     }

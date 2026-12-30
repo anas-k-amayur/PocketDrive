@@ -1,13 +1,29 @@
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using PocketDrive.Server;
 
 namespace PocketDrive.Desktop.Places;
 
 public sealed partial class MapSurface
 {
-    internal IReadOnlyDictionary<(int Zoom, int X, int Y), ImageSource> Tiles { get; set; } =
-        new Dictionary<(int, int, int), ImageSource>();
+    internal sealed record TileImage(BitmapSource Image, int Levels)
+    {
+        internal static TileImage From(BitmapSource source, int levels, int x, int y)
+        {
+            if (levels == 0) return new TileImage(source, 0);
+            int mask = (1 << levels) - 1;
+            int side = source.PixelWidth >> levels;
+            // Low bits select the quadrant even when x wraps west of the date line.
+            var region = new Int32Rect((x & mask) * side, (y & mask) * side, side, side);
+            var child = new CroppedBitmap(source, region);
+            child.Freeze();
+            return new TileImage(child, levels);
+        }
+    }
+
+    internal IReadOnlyDictionary<(int Zoom, int X, int Y), TileImage> Tiles { get; set; } =
+        new Dictionary<(int, int, int), TileImage>();
 
     private void DrawTiles(DrawingContext dc)
     {
@@ -16,7 +32,7 @@ public sealed partial class MapSurface
             if (key.Zoom != viewport.Zoom) continue;
             var x = viewport.Left + 256 * key.X;
             var y = viewport.Top + 256 * key.Y;
-            dc.DrawImage(bitmap, new Rect(Math.Round(x), Math.Round(y), 256, 256));
+            dc.DrawImage(bitmap.Image, new Rect(Math.Round(x), Math.Round(y), 256, 256));
         }
     }
 }
@@ -32,7 +48,7 @@ public partial class PlacesView
     private void ClearTiles()
     {
         Cancel(ref viewJob);
-        Surface.Tiles = new Dictionary<(int, int, int), ImageSource>();
+        Surface.Tiles = new Dictionary<(int, int, int), MapSurface.TileImage>();
         MapStatus.Text = "Natural Earth";
         Surface.InvalidateVisual();
     }
@@ -94,7 +110,7 @@ public partial class PlacesView
         var id = basemapId;
         var sources = maps.Installed.Where(p => id == null || p.Id == id).ToArray();
         var previous = Surface.Tiles;
-        var tiles = new Dictionary<(int, int, int), ImageSource>();
+        var tiles = new Dictionary<(int, int, int), MapSurface.TileImage>();
         var z = view.Zoom;
         var count = 1 << z;
         var left = (int)Math.Floor(-view.Left / 256);
@@ -111,13 +127,22 @@ public partial class PlacesView
             if (sources.Length != 0)
                 await Task.Run(() =>
                 {
-                    for (var y = top; y <= bottom; y++)
-                    for (var x = left; x <= right && tiles.Count < 180; x++)
+                    var pending = new List<(int X, int Y)>();
+                    for (var y = top; y <= bottom && pending.Count + tiles.Count < 180; y++)
+                    for (var x = left; x <= right && pending.Count + tiles.Count < 180; x++)
                     {
                         ct.ThrowIfCancellationRequested();
                         if (previous.TryGetValue((z, x, y), out var cached)) tiles[(z, x, y)] = cached;
-                        else if (maps.Tile(z, x, y, id) is byte[] data && FormatHelpers.DecodeBitmap(data) is { } bitmap)
-                            tiles[(z, x, y)] = bitmap;
+                        else pending.Add((x, y));
+                    }
+                    foreach (var raster in maps.ReadTiles(z, pending, id, ct))
+                    {
+                        if (FormatHelpers.DecodeBitmap(raster.Data) is not { } bitmap) continue;
+                        foreach (var (x, y) in raster.Cells)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            tiles[(z, x, y)] = MapSurface.TileImage.From(bitmap, raster.Levels, x, y);
+                        }
                     }
                 }, ct);
             if (ct.IsCancellationRequested) return;
@@ -125,6 +150,7 @@ public partial class PlacesView
             Surface.InvalidateVisual();
             var fallback = id == Earth ? "Built-in map" : tiles.Count == 0 ? "For street detail, add an offline regional map for this area and zoom."
                 : tiles.Count < (right - left + 1) * (bottom - top + 1) ? "Regional map · partial coverage" : "Regional map";
+            if (tiles.Values.Any(tile => tile.Levels > 0)) fallback += " · Magnified tiles";
             MapStatus.Text = $"{fallback}  ·  Natural Earth  {string.Join(" · ", sources.Select(p => p.Attribution).Distinct())} {server.Places.Regions.Credit}";
         }
         catch (Exception) { if (!ct.IsCancellationRequested) MapStatus.Text = "Map package is damaged or unsupported."; }

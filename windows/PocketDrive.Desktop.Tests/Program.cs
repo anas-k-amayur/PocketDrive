@@ -36,6 +36,26 @@ internal static class Program
         Check(view.Pixel(90, 0) == view.Pixel(Viewport.Limit, 0), "pole clamping");
         var region = view.Fit(new GeoBounds()).Bounds;
         Check(region.North == 90 && region.South == -90, "full world includes polar assets");
+        foreach (var side in new[] { 256, 512 })
+        {
+            var pixels = new byte[side * side];
+            for (var i = 0; i < pixels.Length; i++)
+                pixels[i] = (byte)((i % side) / (side / 32) + (i / side) / (side / 32) * 5);
+            var parent = BitmapSource.Create(side,side,96,96,PixelFormats.Gray8,null,pixels,side);
+            parent.Freeze();
+            foreach (var (level,x,y) in new[] { (0,0,0), (1,-1,0), (2,6,7), (5,-1,31) })
+            {
+                var child = MapSurface.TileImage.From(parent,level,x,y);
+                int width = side >> level;
+                var data = new byte[width * width];
+                child.Image.CopyPixels(data,width,0);
+                int mask = (1 << level) - 1;
+                int start = ((y & mask) * side + (x & mask)) * width;
+                Check(child.Image.IsFrozen && child.Image.PixelWidth == width && child.Image.PixelHeight == width &&
+                    child.Levels == level && data[0] == pixels[start] &&
+                    data[^1] == pixels[start + (width - 1) * (side + 1)], "Parent crop offset and scale");
+            }
+        }
         var map = new MapSurface();
         map.Measure(new Size(800, 600));
         map.Arrange(new Rect(0, 0, 800, 600));

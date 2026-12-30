@@ -218,7 +218,8 @@ internal class MapPanel(
                             if (mode == 2) s(R.string.map_legend) else s(R.string.map_badges)
                     }
                     attribution.text = listOfNotNull(if (line) s(R.string.map_sequence) else null,
-                        "Natural Earth",regionalCredit.ifEmpty { null },tiles.second.ifEmpty { null },
+                        s(R.string.map_earth),regionalCredit.ifEmpty { null },tiles.second.ifEmpty { null },
+                        if (tiles.first.any { it.levels > 0 }) s(R.string.map_magnified) else null,
                         if (!packages.builtInOnly && tiles.first.size < keys.size) s(R.string.map_fallback) else null).joinToString(" · ")
                     map.invalidate()
                     if (index && stats.pending > 0) ui.postDelayed(progress,8000)

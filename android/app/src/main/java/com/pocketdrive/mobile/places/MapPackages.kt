@@ -30,10 +30,11 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
     private fun stop() { stopped=true; transport?.close() }
     private fun running() { if (stopped || closed) throw InterruptedIOException() }
     fun tiles(keys: List<AtlasView.Key>, signal: CancellationSignal) = store.tiles(keys,signal)
-    private fun <T> task(remote: Region? = null, block: ((Long)->Unit) -> T, done: (T)->Unit) {
+    private fun <T> task(remote: Region? = null, block: ((Long)->Unit) -> T,
+                         initial: Int = R.string.map_loading, progress: ((Long) -> String)? = null, done: (T)->Unit) {
         if (busy) { note(s(R.string.map_busy)); return }
         busy = true; stopped = false
-        val message = label(s(R.string.map_loading))
+        val message = label(s(initial))
         val dialog = AlertDialog.Builder(a).setTitle(s(R.string.map_offline)).setView(message)
             .setCancelable(false).setNegativeButton(android.R.string.cancel) { _, _ -> stop() }
             .apply { if (remote!=null) setNeutralButton(s(R.string.map_pause_map),null) }.present()
@@ -45,7 +46,7 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
                 block { bytes ->
                     if (SystemClock.elapsedRealtime()-last>180) {
                         last = SystemClock.elapsedRealtime()
-                        handler.post { message.text = a.getString(R.string.map_transfer_bytes,bytes,remote?.size?.toString() ?: "…") }
+                        handler.post { message.text = progress?.invoke(bytes) ?: a.getString(R.string.map_transfer_bytes,bytes,remote?.size?.toString() ?: "…") }
                     }
                 }
             }
@@ -58,7 +59,9 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
                 }
                 result.onSuccess(done).onFailure {
                     note(when (it) {
-                        is LowStorage -> s(R.string.map_low)
+                        is LowStorage, is android.database.sqlite.SQLiteFullException -> s(R.string.map_low)
+                        is OsmExtract.TooLarge -> s(R.string.map_osm_large)
+                        is OsmExtract.NoFeatures -> s(R.string.map_osm_empty)
                         is DuplicateMap -> s(R.string.map_duplicate)
                         else -> s(R.string.map_damaged)
                     })
@@ -97,7 +100,7 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
             choose(s(R.string.map_offline)+" · Natural Earth 5.1.2",
                 listOf(s(R.string.map_import_map),s(R.string.map_pc_maps),
                     s(R.string.map_wifi)+" · "+(if (prefs.getBoolean("wifi",true)) "✓" else "−"),
-                    s(R.string.map_regions)+" "+Boundaries.current(a).credit) +
+                    s(R.string.map_regions)+" "+Boundaries.current(a).credit,s(R.string.map_osm)) +
                     files.map { prefs.getString(it.name,it.name.take(10)).orEmpty()+" · "+it.length()+" B" }) {
                 when (it) {
                     0 -> pick(null)
@@ -105,17 +108,42 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
                     2 -> { prefs.edit().putBoolean("wifi",!prefs.getBoolean("wifi",true)).apply(); show() }
                     3 -> choose(s(R.string.map_regions),listOf(s(R.string.map_region_replace),s(R.string.map_region_remove))) { n ->
                         if (n==0) a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
-                            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),8122)
+                            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),8122)
                         else confirm(s(R.string.map_region_remove)) { regions(null) }
                     }
-                    else -> manage(files[it-4])
+                    4 -> confirm(s(R.string.map_osm_source)) {
+                        a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).setType("*/*"),8123)
+                    }
+                    else -> manage(files[it-5])
+                }
+            }
+        }
+    }
+    private fun buildLocal(uri: android.net.Uri) {
+        task(initial=R.string.map_osm_read,block={
+            require(uri.scheme == android.content.ContentResolver.SCHEME_CONTENT)
+            requireNotNull(a.contentResolver.openInputStream(uri)).use { OsmExtract.prepare(it,::running) }
+        }) { plan ->
+            form(s(R.string.map_osm),listOf(s(R.string.map_osm_name) to "",s(R.string.map_osm_version) to "1")) { fields ->
+                val (name,version) = fields
+                require(OsmBuilder.valid(name,version))
+                val count = plan.tiles.size
+                confirm(a.getString(R.string.map_osm_confirm,name,version,count,plan.minZoom,plan.maxZoom,plan.spaceMiB)) {
+                    task(block={ report ->
+                        OsmBuilder.install(a.cacheDir,store,plan,name,version,::running,report)
+                    },progress={ a.getString(R.string.map_osm_render,it,count) }) { region ->
+                        store.select(BaseMap.Package(region.id))
+                        changed(region)
+                    }
                 }
             }
         }
     }
     private fun pick(old: File?) {
         update=old
-        a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),8120)
+        a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).setType("*/*"),8120)
     }
     private fun regions(uri: android.net.Uri?) {
         task(block={
@@ -127,8 +155,9 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
         }) { changed(null); show() }
     }
     fun result(code: Int, result: Int, data: Intent?): Boolean {
-        if (code !in 8120..8122) return false
+        if (code !in 8120..8123) return false
         val uri = data?.data?.takeIf { result==Activity.RESULT_OK } ?: return true
+        if (code==8123) { buildLocal(uri); return true }
         if (code==8122) { confirm(s(R.string.map_region_replace)) { regions(uri) }; return true }
         if (code==8120) confirm(s(R.string.map_import_confirm)) {
             task(block={ report ->
@@ -158,7 +187,7 @@ internal class MapPackages(a: Activity, private val panel: BackupPanel, private 
                     3 -> confirm(s(R.string.map_rights)) {
                         export=r
                         a.startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/vnd.sqlite3")
-                            .putExtra(Intent.EXTRA_TITLE,"region.mbtiles"),8121)
+                            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).putExtra(Intent.EXTRA_TITLE,"region.mbtiles"),8121)
                     }
                     4 -> delete(f)
                 }

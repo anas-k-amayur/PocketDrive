@@ -12,6 +12,12 @@
 
 The shared renderer contract is data plus tile addressing. Native drawing and existing SQLite libraries work with the project targets without installing another runtime, shader set, font bundle or internet-dependent style. Mapsui and MapLibre were considered but no integration was necessary for this raster-only scope. No claim is made about arbitrary MBTiles SDK compatibility. MetadataExtractor 2.10.0 targets a runtime compatible with .NET 10. AndroidX ExifInterface 1.4.2 builds on the project's API 29 floor. AndroidX WorkManager 2.10.0 and OkHttp 4.12.0 were already present. See [notices](../THIRD_PARTY_LICENSES.md).
 
+## Local street layers
+
+The optional XML builders use a bounded node-first pass, a per-zoom drawing budget and the native drawing API for each platform. They generate PNG tiles in a temporary directory and submit a flat TMS database to the normal installer. Android runs the picker workflow on the map manager worker, requests a local document and disables XML document type processing. Both builders skip incomplete ways. Only the rendering and package metadata are retained. The local extract is never used to query a network service.
+
+For a missing raster, the viewport checks eligible packages at the requested resolution before trying parents in nearest-first order, up to five levels. Sibling cells share one source image. The low bits of the unwrapped XYZ cell select its north-origin crop. Only the SQLite lookup inverts the parent row to TMS. A package-specific choice never borrows a tile from a different package. Neither tile selection nor magnification changes photo coordinates, clustering or indexing.
+
 ## Boundaries of the implementation
 
 Server consent is per profile and device folder. Maps for redistribution are explicitly shared globally with paired devices. Saved points, trip groupings, histories and regional boundary files remain local. Android settings are per installation. Desktop map preferences are per profile. Reassignment and revocation require a connection before the phone can know about the change. A disconnected device cannot provide a fresh verification. A geotag must never change backup eligibility or deletion consent.
