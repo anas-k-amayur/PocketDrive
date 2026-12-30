@@ -50,3 +50,15 @@ Record app build, OS version, device model, network topology, successful/failed/
 ## Places
 
 See [Places acceptance](PLACES_TEST_MATRIX.md), [benchmark commands](BUILD.md) and [run results](PLACES_IMPLEMENTATION.md). The automated suite uses generated EXIF, arbitrary synthetic coordinates, a temporary SQLite database, a synthetic 256-pixel PNG and local loopback servers. No handset status is inferred from JVM test results.
+
+## Reinstalled phone
+
+The Windows loopback suite exercises credential replacement, two competing scans, revocation, stale folder and profile choices, restart, and offline manifest recovery. Android host fixtures exercise fresh SQLite state, verified matches across pages, authorization changes, transaction rollback, deletion of stale cache rows and upload selection. Use synthetic files and disposable app data only.
+
+| Scenario | Procedure and expected result | Physical result |
+|---|---|---|
+| Fresh installation | Back up test media. Reinstall on a disposable phone, use [recovery](PHONE_RECOVERY.md) and grant original access. Verify one Windows device, the original folder and zero uploads of unchanged media. Add one file and change one. Only those two should need an ordinary upload. | Pending |
+| Similar devices | Pair two same-model phones in separate profiles. Recover one, check the other remains authorized only for its own folder and the replaced token is refused. | Pending |
+| Offline drive | Disconnect one destination, reinstall and recover. Offline copies stay labelled offline. Reconnect the drive and verify restore with the original hash. | Pending |
+| Permissions and interruption | Pair without media access. Grant access later. Interrupt a manifest page and reconnect. Check the cursor resumes and matching files stay out of the queue. | Pending |
+| Hotspot | Repeat on router-free Wi-Fi with internet disabled. Include a screen-off backup and verify QR expiration, cancellation and address changes. | Pending |

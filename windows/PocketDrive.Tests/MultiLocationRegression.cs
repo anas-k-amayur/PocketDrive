@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using PocketDrive.Server;
 
-internal static class MultiLocationRegression
+internal static partial class MultiLocationRegression
 {
     private const string Api = "/api/v1";
 
@@ -15,6 +15,7 @@ internal static class MultiLocationRegression
         await TestProfilesFoldersRePairingAndMultiLocation();
         await TestMarkerMismatchAndRelink();
         await TestPerDeviceRevokeAndConcurrency();
+        await TestPhoneRecovery();
         Console.WriteLine("PASS: all Phases 1-3 migration, multi-profile/folder, multi-location, marker, offline cache, concurrency and per-device revoke checks.");
     }
 

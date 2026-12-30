@@ -56,6 +56,7 @@ class ServerConnection(context: Context) {
     }
 
     fun connect(qr: PairingQr? = null): ConnectedServer {
+        require(qr?.recovery != true) { "Confirm recovery on the phone first." }
         val saved = if (qr == null) trusted.last() else trusted.load(qr.fingerprint)
         val fingerprint = qr?.fingerprint ?: saved?.fingerprint
             ?: throw IOException("Scan the QR code displayed on Windows.")
@@ -65,7 +66,10 @@ class ServerConnection(context: Context) {
         val record = if (saved == null) pair(qr, route, fingerprint, endpoints) else
             saved.copy(address = route.address, endpoints = (listOf(route.address) + endpoints).distinct(),
                 id = route.id, name = route.name)
-        if (record != saved) trusted.save(record)
+        if (record != saved) synchronized(pairingLock) {
+            // A slow background probe must not restore an older token after confirmed recovery.
+            if (saved == null || trusted.load(fingerprint) == saved) trusted.save(record)
+        }
         val session = try {
             authenticate(record, route.network)
         } catch (error: ApiFailure) {
@@ -76,6 +80,27 @@ class ServerConnection(context: Context) {
         }
         return session
     }
+
+    /** Only the explicit recovery confirmation may consume this one-use QR. Deliberately
+     * bypass stored credentials, including a still-valid token or a lost Android Keystore key. */
+    fun recoverConfirmed(qr: PairingQr, rotated: (sameDevice: Boolean) -> Unit): ConnectedServer {
+        require(qr.recovery)
+        val route = probe(qr.endpoints,qr.fingerprint,qr.serverId)
+        require(qr.expiresAt > java.time.Instant.now().epochSecond) { "This QR code expired. Generate a new code on Windows." }
+        val record = pair(qr,route,qr.fingerprint,qr.endpoints)
+        // Windows has now invalidated the previous token. Preserve the replacement even
+        // if the local network drops between the pairing response and the storage query.
+        val sameDevice = synchronized(pairingLock) {
+            val previous = runCatching { trusted.load(qr.fingerprint) }.getOrNull()
+            trusted.save(record)
+            previous != null && previous.id == record.id && previous.deviceId.isNotBlank() &&
+                previous.deviceId == record.deviceId
+        }
+        rotated(sameDevice)
+        return authenticate(record,route.network)
+    }
+
+    private companion object { val pairingLock = Any() }
 
     private fun pair(qr: PairingQr?, route: Route, fingerprint: String, endpoints: List<String>): TrustedServer {
         checkNotNull(qr)

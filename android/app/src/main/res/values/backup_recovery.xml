@@ -1,0 +1,22 @@
+<resources>
+    <string name="backup_reconnect_pc">Reconnect</string>
+    <string name="backup_reinstalled">Reinstalled?</string>
+    <string name="backup_recovery_title">Reconnect a reinstalled phone</string>
+    <string name="backup_recovery_help">On Windows, open Overview → Reconnect reinstalled phone. Select the original device folder and check the profile before scanning.\n\nIf the old phone was revoked, open Devices &amp; Pairing, choose Existing folder and generate a code.\n\nConnect the backup drive and join the same Wi-Fi or hotspot. Allow access to your photos and videos so PocketDrive can compare their original bytes with verified backups.</string>
+    <string name="backup_recovery_scan">Scan QR code</string>
+    <string name="backup_recovery_confirm">Use the existing folder selected on %1$s? This replaces any saved pairing for that PC. Only continue if you chose the correct profile and folder on Windows.\n\nWith original media access, PocketDrive checks verified backups and reads local files to compare SHA-256 hashes. That permission includes embedded location metadata. You can still pair and restore without it. This check can take time and does not start a new upload.</string>
+    <string name="backup_recovery_continue">Reconnect and check</string>
+    <string name="backup_recovery_busy">A backup operation is running. Finish or pause it, then scan the recovery code again.</string>
+    <string name="backup_recovery_pairing">Verifying the Windows PC and reconnecting…</string>
+    <string name="backup_recovery_checking">Checking existing backups and reading local files to compare SHA-256 hashes…</string>
+    <string name="backup_recovery_manifest">Checking the existing backup library…</string>
+    <string name="backup_recovery_permission">Connected. Allow original media access to compare local files with verified backups.</string>
+    <string name="backup_recovery_allow">Check original files</string>
+    <string name="backup_recovery_changed">The PC or backup destination changed. Reconnect and select your items again.</string>
+    <string name="backup_nothing_pending">No selected files need to be uploaded.</string>
+    <string name="backup_recovery_result">Verified matches among accessible photos and videos · %1$d / %2$d</string>
+    <string name="backup_recovery_folder">%1$s / %2$s</string>
+    <string name="backup_recovery_no_media">No accessible media found. Check photo and video permissions in Settings.</string>
+    <string name="backup_recovery_drive">Connect the backup drive to finish checking existing backups.</string>
+    <string name="backup_recovery_retry">Paired. The backup check was interrupted. Reconnect to retry.</string>
+</resources>

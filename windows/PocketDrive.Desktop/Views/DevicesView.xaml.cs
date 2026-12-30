@@ -10,6 +10,7 @@ public partial class DevicesView : UserControl
 {
     private PhaseZeroServer? server;
     public event Action<Guid?, Guid?>? RequestNewQr;
+    public event Action<TrustedDevice>? RequestRecovery;
     public event Action? Changed;
 
     public DevicesView()
@@ -30,6 +31,7 @@ public partial class DevicesView : UserControl
         PairingPlaceholder.Text = placeholder;
         PairingPlaceholder.Visibility = bitmap is null ? Visibility.Visible : Visibility.Collapsed;
         PairButton.IsEnabled = canGenerate;
+        if (bitmap != null) Page.ScrollToTop();
     }
 
     public void Refresh()
@@ -88,6 +90,24 @@ public partial class DevicesView : UserControl
 
         if (device.RevokedAt is null)
         {
+            if (folders.FirstOrDefault(f => f.FolderId == device.ActiveFolderId) is { } folder)
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"{folder.AssetCount:N0} items · Last seen {device.LastSeen?.LocalDateTime.ToString("g") ?? "unknown"}",
+                    Style = (Style)Application.Current.FindResource("SubtleText"),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                var reconnect = new Button
+                {
+                    Content = new TextBlock { Text = "Reconnect reinstalled phone", TextWrapping = TextWrapping.Wrap },
+                    Style = (Style)Application.Current.FindResource("PrimaryButton")
+                };
+                reconnect.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding(nameof(IsEnabled)) { Source = PairButton });
+                reconnect.Click += (_, _) => RequestRecovery?.Invoke(device);
+                stack.Children.Add(reconnect);
+            }
             var assign = new Button { Content = "Assign folder" };
             assign.Click += (_, _) => AssignFolder(device, folders);
             actions.Children.Add(assign);
@@ -112,8 +132,8 @@ public partial class DevicesView : UserControl
 
     private void NewQr_Click(object sender, RoutedEventArgs e)
     {
-        var target = PairingTargetBox.SelectedItem as PairingTarget;
-        RequestNewQr?.Invoke(target?.FolderId, target?.ProfileId);
+        if (PairingTargetBox.SelectedItem is PairingTarget target)
+            RequestNewQr?.Invoke(target.FolderId, target.ProfileId);
     }
 
     private void RenameDevice(TrustedDevice device)

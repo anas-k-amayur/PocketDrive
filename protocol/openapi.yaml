@@ -152,6 +152,13 @@ paths:
                   phase: { const: 0 }
   /pairing/verify:
     post:
+      summary: Redeem the one-use QR code selected on the PC
+      description: >-
+        A normal code adds a pairing to the folder chosen on Windows.
+        A recovery code rotates the credential of one active pairing in place.
+        The server binds the code to the device, profile and folder. The client
+        cannot select these identifiers. The previous token remains valid until
+        successful redemption. A stale, revoked or already used code fails.
       security: []
       requestBody:
         required: true
@@ -165,7 +172,7 @@ paths:
                 deviceName: { type: string, minLength: 1, maxLength: 80 }
       responses:
         '200':
-          description: Paired device credential.
+          description: Fresh device credential. Recovery returns the original deviceId and invalidates its previous bearer.
           content:
             application/json:
               schema:
@@ -358,7 +365,16 @@ paths:
                     items: { $ref: '#/components/schemas/UserFolder' }
   /backup/manifest:
     get:
+      description: The paired folder is always derived from the authenticated credential.
       parameters:
+        - name: allowCached
+          in: query
+          description: >-
+            With an explicit locationId, request last known metadata when a
+            drive is unavailable. A metadataOnly page includes deletion
+            tombstones and can advance this destination's cursor. It does
+            not establish that an original file is currently accessible.
+          schema: { type: boolean, default: false }
         - $ref: '#/components/parameters/After'
         - $ref: '#/components/parameters/Limit'
         - name: reconcile
@@ -529,7 +545,7 @@ components:
       schema: { type: string, format: uuid }
   responses:
     Manifest:
-      description: Changes for the active destination. An unavailable destination does not advance the cursor.
+      description: Changes for the requested destination. An unavailable destination advances the cursor only for explicitly requested metadataOnly pages.
       content:
         application/json:
           schema:
@@ -538,6 +554,7 @@ components:
             properties:
               destinationId: { type: string, format: uuid }
               available: { type: boolean }
+              metadataOnly: { type: boolean, default: false }
               nextRevision: { type: integer, minimum: 0 }
               hasMore: { type: boolean }
               entries:

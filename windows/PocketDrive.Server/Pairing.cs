@@ -20,6 +20,7 @@ internal sealed class Pairing
     private long codeTimestamp;
     private Guid? pendingFolderId;
     private Guid? pendingProfileId;
+    private Guid? pendingRecoveryDeviceId;
 
     public Pairing(LocalDatabase db, UserFolders folders)
     {
@@ -50,6 +51,10 @@ internal sealed class Pairing
 
     public IReadOnlyList<TrustedDevice> GetTrustedDevices(bool includeRevoked = false)
     {
+        // Never acquire the pairing lock inside a database read. Redemption takes
+        // these locks in the opposite order and may coincide with a dashboard poll.
+        Dictionary<Guid, DateTimeOffset> seenSnapshot;
+        lock (sync) seenSnapshot = new(lastSeen);
         return db.Read(conn =>
         {
             var list = new List<TrustedDevice>();
@@ -68,15 +73,11 @@ internal sealed class Pairing
             while (reader.Read())
             {
                 var id = LocalDatabase.ReadGuid(reader, 0);
-                DateTimeOffset? seen;
-                lock (sync)
-                {
-                    seen = lastSeen.TryGetValue(id, out var s)
-                        ? s
-                        : LocalDatabase.ReadNullableInt64(reader, 6) is long ms
-                            ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
-                            : null;
-                }
+                DateTimeOffset? seen = seenSnapshot.TryGetValue(id, out var s)
+                    ? s
+                    : LocalDatabase.ReadNullableInt64(reader, 6) is long ms
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
+                        : null;
                 var revokedAt = LocalDatabase.ReadNullableInt64(reader, 7) is long r
                     ? DateTimeOffset.FromUnixTimeMilliseconds(r)
                     : (DateTimeOffset?)null;
@@ -94,30 +95,38 @@ internal sealed class Pairing
         });
     }
 
-    public PairingSession CreateSession(Guid? targetFolderId = null, Guid? targetProfileId = null)
+    public PairingSession CreateSession(Guid? targetFolderId = null, Guid? targetProfileId = null,
+        Guid? recoveryDeviceId = null)
     {
-        if (targetFolderId is { } fid)
-        {
-            var folder = folders.GetFolder(fid) ?? throw new ArgumentException("Selected folder was not found.");
-            if (folder.Archived)
-                throw new ArgumentException("Cannot pair directly to an archived folder.");
-        }
-        else if (targetProfileId is { } pid)
-        {
-            if (folders.ListProfiles(includeArchived: true).All(p => p.ProfileId != pid))
-                throw new ArgumentException("Selected profile was not found.");
-        }
-
         lock (sync)
         {
             ClearCode();
+            if (targetFolderId is { } fid)
+            {
+                var folder = folders.GetFolder(fid) ?? throw new ArgumentException("Selected folder was not found.");
+                if (folder.Archived || (targetProfileId.HasValue && targetProfileId != folder.ProfileId))
+                    throw new ArgumentException("The folder was archived or moved. Choose its current profile and folder.");
+                targetProfileId = folder.ProfileId;
+            }
+            if (targetProfileId is { } pid && folders.ListProfiles().All(p => p.ProfileId != pid))
+                throw new ArgumentException("Selected profile is unavailable.");
+            if (recoveryDeviceId is { } id &&
+                !devices.Any(d => d.Id == id && d.ActiveFolderId == targetFolderId && d.RevokedAt is null))
+                throw new ArgumentException("The selected device was revoked or reassigned. Refresh the device list.");
+
             code = RandomNumberGenerator.GetBytes(12);
             codeTimestamp = TimeProvider.System.GetTimestamp();
             pendingFolderId = targetFolderId;
             pendingProfileId = targetProfileId;
+            pendingRecoveryDeviceId = recoveryDeviceId;
             return new PairingSession(Convert.ToHexStringLower(code),
                 TimeProvider.System.GetUtcNow().Add(CodeLifetime));
         }
+    }
+
+    public void CancelSession()
+    {
+        lock (sync) ClearCode();
     }
 
     public PairingResponse? Verify(string? submittedCode, string deviceName)
@@ -130,51 +139,77 @@ internal sealed class Pairing
             try
             {
                 ExpireCode();
-                if (code is null || devices.Count(d => d.RevokedAt is null) >= MaxActiveDevices ||
+                if (code is null || (pendingRecoveryDeviceId is null && devices.Count(d => d.RevokedAt is null) >= MaxActiveDevices) ||
                     !CryptographicOperations.FixedTimeEquals(code, submitted))
                     return null;
 
                 var token = RandomNumberGenerator.GetBytes(32);
                 try
                 {
-                    var deviceId = Guid.NewGuid();
+                    var recovery = pendingRecoveryDeviceId.HasValue;
+                    var deviceId = pendingRecoveryDeviceId ?? Guid.NewGuid();
                     var hash = SHA256.HashData(token);
                     var nowOffset = TimeProvider.System.GetUtcNow();
                     var nowMs = nowOffset.ToUnixTimeMilliseconds();
-                    var chosenFolderId = pendingFolderId;
                     var chosenProfileId = pendingProfileId ?? folders.DefaultProfileId;
-                    Guid activeFolderId = Guid.Empty;
+                    var activeFolderId = pendingFolderId ?? Guid.Empty;
+                    var index = recovery ? devices.FindIndex(d => d.Id == deviceId && d.RevokedAt is null &&
+                        d.ActiveFolderId == activeFolderId) : -1;
+                    // Consume a matching code even if an administrative change has made
+                    // its target invalid. Never fall back to creating a different folder.
+                    ClearCode();
+                    if (recovery && index < 0) return null;
 
-                    db.Write((conn, tx) =>
+                    var accepted = db.Write((conn, tx) =>
                     {
-                        if (chosenFolderId is { } existingFolder)
-                        {
-                            activeFolderId = existingFolder;
-                        }
-                        else
-                        {
-                            var created = UserFolders.CreateFolderInTransaction(conn, tx, chosenProfileId, deviceName, deviceId, nowMs);
-                            activeFolderId = created.FolderId;
-                        }
-
                         using var cmd = conn.CreateCommand();
                         cmd.Transaction = tx;
                         cmd.CommandText = """
-                            INSERT INTO paired_devices(device_id, name, token_hash, active_folder_id, last_seen_at, revoked_at, created_at)
-                            VALUES ($id, $name, $hash, $folder, $now, NULL, $now);
+                            SELECT 1 FROM user_profiles p
+                            WHERE p.profile_id=$profile AND p.archived=0 AND
+                                ($folder IS NULL OR EXISTS (
+                                    SELECT 1 FROM user_folders f WHERE f.folder_id=$folder
+                                        AND f.profile_id=p.profile_id AND f.archived=0));
                             """;
+                        cmd.Parameters.AddWithValue("$profile", chosenProfileId.ToString("D"));
+                        cmd.Parameters.AddWithValue("$folder", activeFolderId == Guid.Empty ? DBNull.Value : activeFolderId.ToString("D"));
+                        if (cmd.ExecuteScalar() is null) return false;
+                        cmd.Parameters.Clear();
+
+                        if (recovery)
+                        {
+                            // The PC alone chose the identity. Rotate its credential in
+                            // place, preserving the name, folder, origin and backup history.
+                            cmd.CommandText = """
+                                UPDATE paired_devices SET token_hash=$hash, last_seen_at=$now
+                                WHERE device_id=$id AND active_folder_id=$folder AND revoked_at IS NULL;
+                                """;
+                        }
+                        else
+                        {
+                            if (activeFolderId == Guid.Empty)
+                                activeFolderId = UserFolders.CreateFolderInTransaction(conn, tx, chosenProfileId,
+                                    deviceName, deviceId, nowMs).FolderId;
+                            cmd.CommandText = """
+                                INSERT INTO paired_devices(device_id, name, token_hash, active_folder_id, last_seen_at, revoked_at, created_at)
+                                VALUES ($id, $name, $hash, $folder, $now, NULL, $now);
+                                """;
+                            cmd.Parameters.AddWithValue("$name", deviceName);
+                        }
                         cmd.Parameters.AddWithValue("$id", deviceId.ToString("D"));
-                        cmd.Parameters.AddWithValue("$name", deviceName);
                         cmd.Parameters.AddWithValue("$hash", hash);
                         cmd.Parameters.AddWithValue("$folder", activeFolderId.ToString("D"));
                         cmd.Parameters.AddWithValue("$now", nowMs);
-                        cmd.ExecuteNonQuery();
+                        return cmd.ExecuteNonQuery() == 1;
                     });
 
-                    devices.Add(new DeviceRow(deviceId, deviceName, hash, activeFolderId, nowMs, null));
+                    if (!accepted) return null;
+                    if (recovery)
+                        devices[index] = devices[index] with { TokenHash = hash, LastSeenAt = nowMs };
+                    else
+                        devices.Add(new DeviceRow(deviceId, deviceName, hash, activeFolderId, nowMs, null));
                     lastSeen[deviceId] = nowOffset;
                     lastSeenPersistedTick[deviceId] = Environment.TickCount64;
-                    ClearCode();
                     return new PairingResponse(Convert.ToHexStringLower(token), deviceId);
                 }
                 finally
@@ -262,6 +297,7 @@ internal sealed class Pairing
                 if (devices[i].Id == deviceId)
                     devices[i] = devices[i] with { RevokedAt = now };
             }
+            if (pendingRecoveryDeviceId == deviceId) ClearCode();
         }
         return true;
     }
@@ -332,6 +368,7 @@ internal sealed class Pairing
             for (var i = 0; i < devices.Count; i++)
                 if (devices[i].Id == deviceId)
                     devices[i] = devices[i] with { ActiveFolderId = folderId };
+            if (pendingRecoveryDeviceId == deviceId && pendingFolderId != folderId) ClearCode();
         }
     }
 
@@ -367,6 +404,7 @@ internal sealed class Pairing
         code = null;
         pendingFolderId = null;
         pendingProfileId = null;
+        pendingRecoveryDeviceId = null;
     }
 
     internal static bool TryDecode(string? value, int bytes, out byte[] decoded)

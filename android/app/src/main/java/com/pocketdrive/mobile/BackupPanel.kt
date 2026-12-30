@@ -66,12 +66,25 @@ class BackupPanel(private val activity: Activity) {
     private val tasks = Executors.newSingleThreadExecutor()
     private val clock = Handler(Looper.getMainLooper())
     private val connectionLabel = TextView(activity)
-    private val reconnect = Button(activity).apply { text = "Reconnect"; setOnClickListener { refresh() } }
-    private val scan = Button(activity).apply { text = "Scan QR code"; setOnClickListener { scanCode() } }
+    private val reconnect = Button(activity).apply { setText(R.string.backup_reconnect_pc); setOnClickListener { refresh() } }
+    private val recoveryHelp = button(activity.getString(R.string.backup_reinstalled)) {
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.backup_recovery_title)
+            .setMessage(R.string.backup_recovery_help)
+            .setPositiveButton(R.string.backup_recovery_scan) { _, _ -> scanCode() }
+            .setNegativeButton(android.R.string.cancel,null).show()
+    }
+    private val recoveryProgress = ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal).apply {
+        isIndeterminate = true
+        visibility = View.GONE
+    }
+    private val scan = Button(activity).apply { setText(R.string.backup_recovery_scan); setOnClickListener { scanCode() } }
     val header: View = column().apply {
         addView(connectionLabel)
+        addView(recoveryProgress)
         addView(LinearLayout(activity).apply {
             addView(reconnect)
+            addView(recoveryHelp)
             addView(scan)
         })
     }
@@ -96,6 +109,7 @@ class BackupPanel(private val activity: Activity) {
     @Volatile private var closed = false
     private var statusMessage = ""
     private var busy = false
+    private var recoveryPending = false
     private var liveSnapshot: TransferSnapshot = TransferSessionHub.snapshot
     private var lastObservedPhase: TransferSessionPhase = liveSnapshot.phase
     private var permissionAction: (() -> Unit)? = null
@@ -433,6 +447,7 @@ class BackupPanel(private val activity: Activity) {
                 targetKeys = validation.eligibleKeys.toSet(),
                 label = "Backing up ${validation.eligibleKeys.size} selected item(s)",
                 folderKey = null,
+                allowOfflineCopies = true,
             )
             onStarted()
         }
@@ -445,7 +460,7 @@ class BackupPanel(private val activity: Activity) {
             redraw()
             return@withOriginalPermission
         }
-        runScopedBackup(current, keys.toSet(), "Backing up selected items", folderKey = null)
+        runScopedBackup(current, keys.toSet(), "Backing up selected items", folderKey = null, allowOfflineCopies = true)
     }
 
     private fun runScopedBackup(
@@ -453,28 +468,41 @@ class BackupPanel(private val activity: Activity) {
         targetKeys: Set<String>,
         label: String,
         folderKey: String?,
+        allowOfflineCopies: Boolean = false,
     ) {
         requestNotificationsIfNeeded()
-        preferences.paused = false
-        val existingScope = preferences.pendingScopeKeys
-        val mergedScope = if (liveSnapshot.isRunning && existingScope != null) {
-            existingScope + targetKeys
-        } else {
-            targetKeys
-        }
-        preferences.pendingFolderBackup = folderKey
-        preferences.pendingScopeKeys = mergedScope
-        preferences.pendingScopeLabel = label
-        activeScopeLabel = label
         submit {
-            val local = engine.catalog.scan()
-            store.index(local)
             val target = engine.destination(current)
-            val eligible = local.filter { it.key in targetKeys && preferences.albumEnabled(it.albumKey) }
-            engine.queue(target, eligible)
-            publish(target, local)
+            val shouldUpload = BackupEngine.operations.withLock {
+                check(session?.trusted == current.trusted && cachedDestination() == target) {
+                    activity.getString(R.string.backup_recovery_changed)
+                }
+                val local = engine.catalog.scan()
+                // Hash candidates against the authorized manifest first, including on the first
+                // manual backup after granting original-media access following reinstallation.
+                engine.reconcile(current,local)
+                val refreshed = store.records(target)
+                val eligible = local.filter {
+                    val state = refreshed[it.key]?.takeIf { row -> row.signature==it.signature() }?.status
+                    it.key in targetKeys && (folderKey == null || it.albumKey == folderKey) &&
+                        preferences.albumEnabled(it.albumKey) && state != BackupStatus.BACKED_UP &&
+                        (allowOfflineCopies || state != BackupStatus.BACKED_UP_OFFLINE)
+                }
+                if (eligible.isNotEmpty()) {
+                    engine.queue(target,eligible)
+                    preferences.paused = false
+                    preferences.pendingFolderBackup = folderKey
+                    preferences.pendingScopeKeys = eligible.mapTo(linkedSetOf()) { it.key }
+                    preferences.pendingScopeLabel = label
+                }
+                publish(target, local)
+                eligible.isNotEmpty()
+            }
             ui {
-                BackupTransferService.start(activity)
+                if (shouldUpload) {
+                    activeScopeLabel = label
+                    BackupTransferService.start(activity)
+                } else statusMessage = activity.getString(R.string.backup_nothing_pending)
                 redraw()
                 onChanged?.invoke()
             }
@@ -694,7 +722,8 @@ class BackupPanel(private val activity: Activity) {
         val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data) ?: return false
         if (scan.contents == null) return true
         try {
-            refresh(PairingQr.parse(scan.contents))
+            val qr = PairingQr.parse(scan.contents)
+            if (qr.recovery) confirmRecovery(qr) else refresh(qr)
         } catch (_: JSONException) {
             statusMessage = "This is not a PocketDrive pairing QR code."
             redraw()
@@ -711,53 +740,138 @@ class BackupPanel(private val activity: Activity) {
             .setBeepEnabled(false).setOrientationLocked(true).initiateScan()
     }
 
-    private fun refresh(qr: PairingQr? = null) {
-        if (closed || busy && qr == null) return
+    private fun confirmRecovery(qr: PairingQr) {
+        // The scanner returns before onResume. Hold off automatic reconnection while deciding.
+        recoveryPending = true
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.backup_recovery_title)
+            .setMessage(activity.getString(R.string.backup_recovery_confirm,qr.name))
+            .setNegativeButton(android.R.string.cancel) { _, _ -> recoveryPending = false }
+            .setOnCancelListener { recoveryPending = false }
+            .setPositiveButton(R.string.backup_recovery_continue) { _, _ -> recover(qr) }.show()
+    }
+
+    private fun clearPreviousPairing() {
+        session = null
+        ui {
+            records.clear()
+            knownLocations = emptyList()
+            knownFolders = emptyList()
+            cachedLibraryManifest = emptyList()
+            cachedReplicasByHash = emptyMap()
+            statusMessage = activity.getString(if (originalPermission()) R.string.backup_recovery_checking
+                else R.string.backup_recovery_manifest)
+            redraw()
+            onChanged?.invoke()
+        }
+    }
+
+    private fun recover(qr: PairingQr) {
+        if (closed) return
+        recoveryProgress.visibility = View.VISIBLE
         submit {
-            val local = engine.catalog.scan()
-            if (qr == null && connections.last() == null) {
-                ui { media = local; redraw() }
-                return@submit
-            }
-            val current = try {
-                connections.connect(qr)
-            } catch (error: Exception) {
-                session = null
-                publish(cachedDestination(), local)
-                throw error
-            }
-            session = current
-            preferences.connection(current.trusted.id, current.trusted.name, current.storage)
-            val target = engine.destination(current)
-            var shouldStartService = false
             val locked = BackupEngine.operations.tryLock()
-            if (locked) {
-                try {
-                    engine.reconcile(current, local)
-                    com.pocketdrive.mobile.places.PlaceWorker.syncSoon(activity)
-                    if (current.storage.optBoolean("available") && !preferences.paused) {
-                        if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
-                            val saved = store.records(target)
-                            val candidates = local.map {
-                                BackupCandidate(it.key, it.albumKey, it.album, it.size, saved[it.key]?.status ?: "not_backed_up")
-                            }
-                            val autoKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
-                            engine.queue(target, local.filter { it.key in autoKeys }, automatic = true)
-                        }
-                        shouldStartService = store.hasPendingTransfers(target)
-                    }
-                } finally {
-                    BackupEngine.operations.unlock()
+            try {
+                if (!locked || TransferSessionHub.snapshot.isRunning) {
+                    ui { statusMessage = activity.getString(R.string.backup_recovery_busy) }
+                    return@submit
                 }
-            }
-            publish(target, local)
-            if (shouldStartService && !liveSnapshot.isRunning && originalPermission()) {
-                ui {
-                    if (active) {
-                        BackupTransferService.start(activity)
-                    } else {
-                        BackupResumeWorker.enqueue(activity)
+                ui { statusMessage = activity.getString(R.string.backup_recovery_pairing); redraw() }
+                val current = connections.recoverConfirmed(qr) { sameDevice ->
+                    // Rotation already took effect on the PC. Hide the previous
+                    // assignment even if fetching /storage or /folders now fails.
+                    clearPreviousPairing()
+                    if (!sameDevice) store.upsertFolders(qr.serverId,emptyList())
+                }
+                preferences.connection(current.trusted.id,current.trusted.name,current.storage)
+                try {
+                    val local = engine.catalog.scan()
+                    engine.reconcile(current,local)
+                    session = current
+                    publish(engine.destination(current),local)
+                    com.pocketdrive.mobile.places.PlaceWorker.syncSoon(activity)
+                    ui {
+                        val matched = local.count { status(it) in BackupStatus.DONE_STATES }
+                        val folder = knownFolders.singleOrNull()
+                        statusMessage = listOfNotNull(
+                            folder?.let { activity.getString(R.string.backup_recovery_folder,it.profileName,it.displayName) },
+                            if (!originalPermission()) activity.getString(R.string.backup_recovery_permission)
+                            else if (local.isEmpty()) activity.getString(R.string.backup_recovery_no_media)
+                            else activity.getString(R.string.backup_recovery_result,matched,local.size),
+                            if (!current.storage.optBoolean("available")) activity.getString(R.string.backup_recovery_drive) else null,
+                        ).joinToString("\n")
                     }
+                } catch (_: Exception) {
+                    session = null
+                    ui { statusMessage = activity.getString(R.string.backup_recovery_retry) }
+                }
+            } finally {
+                if (locked) BackupEngine.operations.unlock()
+                ui { recoveryPending = false; recoveryProgress.visibility = View.GONE }
+            }
+        }
+    }
+
+    private fun refresh(qr: PairingQr? = null) {
+        if (closed || recoveryPending || busy && qr == null) return
+        submit {
+            if (qr != null) {
+                // Keep a newly issued credential and the first authorized manifest snapshot together.
+                if (!BackupEngine.operations.tryLock()) {
+                    ui { statusMessage = activity.getString(R.string.backup_recovery_busy) }
+                    return@submit
+                }
+                try { refreshSession(qr) } finally { BackupEngine.operations.unlock() }
+            } else refreshSession(null)
+        }
+    }
+
+    private fun refreshSession(qr: PairingQr?) {
+        val local = engine.catalog.scan()
+        if (qr == null && connections.last() == null) {
+            ui { media = local; redraw() }
+            return
+        }
+        val current = try {
+            connections.connect(qr)
+        } catch (error: Exception) {
+            session = null
+            publish(cachedDestination(), local)
+            throw error
+        }
+        if (qr != null) clearPreviousPairing()
+        preferences.connection(current.trusted.id, current.trusted.name, current.storage)
+        val target = engine.destination(current)
+        var shouldStartService = false
+        val locked = BackupEngine.operations.tryLock()
+        if (locked) {
+            try {
+                engine.reconcile(current, local)
+                com.pocketdrive.mobile.places.PlaceWorker.syncSoon(activity)
+                if (current.storage.optBoolean("available") && !preferences.paused) {
+                    if (preferences.automatic && originalPermission() && AutomaticBackup.chargingAllowed(activity, preferences)) {
+                        val saved = store.records(target)
+                        val candidates = local.map {
+                            BackupCandidate(it.key, it.albumKey, it.album, it.size, saved[it.key]?.status ?: "not_backed_up")
+                        }
+                        val autoKeys = BackupSelectionPolicy.eligibleForAutomaticBackup(candidates, preferences::albumEnabled).toSet()
+                        engine.queue(target, local.filter { it.key in autoKeys }, automatic = true)
+                    }
+                    shouldStartService = store.hasPendingTransfers(target)
+                }
+            } finally {
+                BackupEngine.operations.unlock()
+            }
+        }
+        session = current
+        publish(target, local)
+        if (qr != null) ui { statusMessage = "" }
+        if (shouldStartService && !liveSnapshot.isRunning && originalPermission()) {
+            ui {
+                if (active) {
+                    BackupTransferService.start(activity)
+                } else {
+                    BackupResumeWorker.enqueue(activity)
                 }
             }
         }
@@ -851,7 +965,10 @@ class BackupPanel(private val activity: Activity) {
         if (statusMessage.isNotBlank()) summary += statusMessage
         connectionLabel.text = summary.joinToString("\n")
         reconnect.isEnabled = !busy
-        reconnect.visibility = if (connected == null) View.VISIBLE else View.GONE
+        val unpaired = connected == null && preferences.lastConnection == 0L
+        recoveryHelp.visibility = if (unpaired) View.VISIBLE else View.GONE
+        recoveryHelp.isEnabled = !busy
+        reconnect.visibility = if (connected == null && !unpaired) View.VISIBLE else View.GONE
         scan.isEnabled = !busy
         drawDashboard()
     }
@@ -869,6 +986,12 @@ class BackupPanel(private val activity: Activity) {
         val failed = pendingIncluded.filter { status(it) == "failed" }
         val videos = media.count { it.isVideo }
         container.addView(label("Backup", 24f))
+        if (session!=null && !originalPermission()) {
+            container.addView(label(activity.getString(R.string.backup_recovery_permission),14f))
+            container.addView(button(activity.getString(R.string.backup_recovery_allow), !busy) {
+                withOriginalPermission { refresh() }
+            })
+        }
         if (knownFolders.isNotEmpty()) {
             val f = knownFolders.first()
             container.addView(label("Folder: ${f.profileName} / ${f.displayName}", 14f))

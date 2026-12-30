@@ -185,7 +185,8 @@ internal sealed class MediaBackups
     }
 
     public async Task<IResult> Manifest(Guid folderId, long after, int limit, bool includeMissing, bool reconcile,
-        CancellationToken cancellationToken, Guid? locationIdFilter = null, bool includeOffline = false, bool includeDeleted = true)
+        CancellationToken cancellationToken, Guid? locationIdFilter = null, bool includeOffline = false, bool includeDeleted = true,
+        bool allowCached = false)
     {
         if (after < 0 || limit is < 1 or > 1000)
             return Problem(400, "Use a nonnegative revision and a page size between 1 and 1000.");
@@ -278,7 +279,9 @@ internal sealed class MediaBackups
         }
 
         var available = root is not null && (!reconcile || await Reconcile(folderId, targetLocId, root, cancellationToken));
-        if (!available)
+        // Reinstalled apps can recover the last verified index for an unplugged
+        // drive. This never changes availability or authorizes an original read.
+        if (!available && !allowCached)
             return Results.Ok(new { destinationId = targetLocId, available = false, nextRevision = after, hasMore = false, entries = Array.Empty<MediaEntry>() });
 
         return db.Read(conn =>
@@ -331,7 +334,8 @@ internal sealed class MediaBackups
             return Results.Ok(new
             {
                 destinationId = targetLocId,
-                available = true,
+                available,
+                metadataOnly = !available,
                 nextRevision = result.Length > 0 ? result[^1].Revision : after,
                 hasMore,
                 entries = result.Select(x => x.Entry).ToArray()

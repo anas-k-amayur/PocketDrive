@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.pocketdrive.mobile.gallery.LocalMedia
 import com.pocketdrive.mobile.places.PlaceSchema
 import org.json.JSONObject
+import java.io.IOException
 
 data class Destination(val server: String, val id: String)
 
@@ -45,7 +46,10 @@ data class RemoteMedia(
 
 fun LocalMedia.signature() = "$generation:$size:$modifiedAt:$capturedAt"
 
-class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db", null, SCHEMA_VERSION) {
+internal data class BackupScope(val folderId: String, val profileId: String)
+
+class BackupStore(context: Context, databaseName: String? = "media-backup.db") :
+    SQLiteOpenHelper(context, databaseName, null, SCHEMA_VERSION) {
     private val app = context.applicationContext
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -202,6 +206,37 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         arrayOf<Any?>(target.server, target.id, row.key, row.signature, row.hash, row.status, row.remoteId,
             row.backedAt, row.verifiedAt, row.operation, row.transfer, row.progress, row.error, if (row.automatic) 1 else 0))
 
+    // A long content digest can outlive the assignment used when it began.
+    // Guard the write in the same SQLite statement as the authorization test.
+    internal fun saveReconciled(target: Destination, row: BackupRecord, scope: BackupScope?) {
+        val guard = if (scope == null) "NOT EXISTS(SELECT 1 FROM authorized_folders WHERE server_id=?)"
+            else "EXISTS(SELECT 1 FROM authorized_folders WHERE server_id=? AND folder_id=? AND profile_id=?)"
+        writableDatabase.compileStatement(
+            "INSERT OR REPLACE INTO backup SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE $guard"
+        ).use { insert ->
+            insert.bindString(1, target.server)
+            insert.bindString(2, target.id)
+            insert.bindString(3, row.key)
+            insert.bindString(4, row.signature)
+            row.hash?.let { insert.bindString(5, it) }
+            insert.bindString(6, row.status)
+            row.remoteId?.let { insert.bindString(7, it) }
+            insert.bindLong(8, row.backedAt)
+            insert.bindLong(9, row.verifiedAt)
+            row.operation?.let { insert.bindString(10, it) }
+            row.transfer?.let { insert.bindString(11, it) }
+            insert.bindLong(12, row.progress)
+            row.error?.let { insert.bindString(13, it) }
+            insert.bindLong(14, if (row.automatic) 1L else 0L)
+            insert.bindString(15, target.server)
+            if (scope != null) {
+                insert.bindString(16, scope.folderId)
+                insert.bindString(17, scope.profileId)
+            }
+            if (insert.executeInsert() < 0) throw IOException("Backup folder changed. Reconnect.")
+        }
+    }
+
     fun hasPendingTransfers(target: Destination): Boolean {
         val placeholders = BackupStatus.ACTIVE_UPLOAD_STATES.joinToString(",") { "?" }
         return readableDatabase.rawQuery(
@@ -241,12 +276,22 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         "SELECT revision FROM manifest_cursor WHERE server=? AND destination=?",
         arrayOf(target.server, target.id)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
-    fun merge(target: Destination, entries: List<RemoteMedia>, revision: Long) {
+    internal fun scope(server: String): BackupScope? =
+        folders(server).singleOrNull()?.let { BackupScope(it.folderId, it.profileId) }
+
+    internal fun merge(target: Destination, entries: List<RemoteMedia>, revision: Long,
+                       expectedScope: BackupScope? = scope(target.server)) {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            // Even an empty page advances a server/destination cursor. Ignore a
+            // response begun before an authorization change, including a revoke.
+            if (scope(target.server) != expectedScope) throw IOException("Backup folder changed. Reconnect.")
             entries.forEach { row ->
                 val resolvedLoc = row.locationId.ifBlank { target.id }
+                if (resolvedLoc != target.id || row.folderId != expectedScope?.folderId.orEmpty()) {
+                    throw IOException("Unexpected backup folder or destination.")
+                }
                 val resolvedAsset = row.assetId.ifBlank { row.id }
                 db.execSQL("INSERT OR REPLACE INTO manifest VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     arrayOf<Any>(target.server, resolvedLoc, row.id, row.key, row.name, row.path, row.album,
@@ -286,7 +331,7 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
     fun allVerifiedManifest(serverId: String): List<RemoteMedia> = readableDatabase.rawQuery(
         """SELECT destination,id,media_key,file_name,relative_path,album,mime,captured,modified,size,sha256,backed_up,verified,state,
             asset_id,location_name,folder_id
-            FROM manifest WHERE server=? AND state='verified' ORDER BY captured DESC""",
+            FROM manifest WHERE server=? AND state='verified' AND verified>0 ORDER BY captured DESC""",
         arrayOf(serverId)).use { rows ->
         buildList {
             while (rows.moveToNext()) {
@@ -305,7 +350,7 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
     fun allLibraryManifest(serverId: String): List<RemoteMedia> = readableDatabase.rawQuery(
         """SELECT destination,id,media_key,file_name,relative_path,album,mime,captured,modified,size,sha256,backed_up,verified,state,
             asset_id,location_name,folder_id
-            FROM manifest WHERE server=? AND state IN ('verified','missing') ORDER BY captured DESC""",
+            FROM manifest WHERE server=? AND (state='missing' OR (state='verified' AND verified>0)) ORDER BY captured DESC""",
         arrayOf(serverId)).use { rows ->
         buildList {
             while (rows.moveToNext()) {
@@ -388,13 +433,14 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         db.beginTransaction()
         try {
             val resolvedAsset = entry.assetId.ifBlank { entry.id }
+            val folderId = verifiedUploadFolder(serverId, entry.folderId)
             db.execSQL("INSERT OR REPLACE INTO manifest VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 arrayOf<Any>(serverId, entry.locationId, entry.id, entry.key, entry.name, entry.path, entry.album,
                     entry.mime, entry.captured, entry.modified, entry.size, entry.hash, entry.backedUp, entry.verified, entry.state,
-                    resolvedAsset, entry.locationName, entry.folderId))
+                    resolvedAsset, entry.locationName, folderId))
             db.execSQL("INSERT OR REPLACE INTO remote_replicas VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 arrayOf<Any?>(serverId, entry.locationId, entry.id, resolvedAsset,
-                    entry.folderId, entry.hash, entry.size, entry.state, entry.backedUp, entry.verified, entry.deletedAt))
+                    folderId, entry.hash, entry.size, entry.state, entry.backedUp, entry.verified, entry.deletedAt))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -482,10 +528,52 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
 
     fun upsertFolders(serverId: String, folders: List<AuthorizedFolder>) {
         val db = writableDatabase
-        val changed = this.folders(serverId).map { it.folderId to it.profileId }.toSet() !=
-            folders.map { it.folderId to it.profileId }.toSet()
+        require(folders.size <= 1 && folders.all {
+            it.serverId == serverId && it.folderId.isNotBlank() && it.profileId.isNotBlank()
+        })
+        val changed: Boolean
+        val reset: Boolean
         db.beginTransaction()
         try {
+            val previous = this.folders(serverId)
+            val current = folders.singleOrNull()
+            changed = previous.map { it.folderId to it.profileId } != folders.map { it.folderId to it.profileId }
+            // v3–5 clients could retain rows for a previous folder even when
+            // authorized_folders already contained the new assignment.
+            val expected = current?.folderId.orEmpty()
+            val mixed = db.rawQuery(
+                """SELECT EXISTS(SELECT 1 FROM manifest WHERE server=? AND folder_id<>? AND folder_id<>'')
+                     OR EXISTS(SELECT 1 FROM remote_replicas WHERE server_id=? AND folder_id<>? AND folder_id<>'')""",
+                arrayOf(serverId, expected, serverId, expected),
+            ).use { it.moveToFirst() && it.getInt(0) != 0 }
+            reset = mixed || current == null || (changed && previous.isNotEmpty())
+            val args = arrayOf(serverId)
+            if (reset || changed) db.delete("manifest_cursor", "server=?", args)
+            if (reset) {
+                // These keys predate folder authorization. Never let an old
+                // job, verified flag or cursor escape its original assignment.
+                // Retain already scoped, still authorized metadata when only
+                // some of the legacy rows are stale.
+                if (mixed && current != null && (!changed || previous.isEmpty())) {
+                    db.delete("manifest", "server=? AND folder_id<>?", arrayOf(serverId, expected))
+                    db.delete("remote_replicas", "server_id=? AND folder_id<>?", arrayOf(serverId, expected))
+                } else {
+                    db.delete("manifest", "server=?", args)
+                    db.delete("remote_replicas", "server_id=?", args)
+                }
+                db.delete("backup", "server=?", args)
+            } else {
+                // A legacy upload completion may have no folder id. Its
+                // manifest entry must be reacquired before it can count.
+                val unscoped = db.delete("manifest", "server=? AND folder_id=''", args) +
+                    db.delete("remote_replicas", "server_id=? AND folder_id=''", args)
+                if (unscoped > 0) {
+                    db.delete("manifest_cursor", "server=?", args)
+                    db.delete("backup", """server=? AND remote_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM remote_replicas r WHERE r.server_id=backup.server
+                          AND r.replica_id=backup.remote_id AND r.folder_id=?)""", arrayOf(serverId, expected))
+                }
+            }
             db.execSQL("DELETE FROM authorized_folders WHERE server_id=?", arrayOf(serverId))
             for (folder in folders) {
                 db.execSQL("INSERT OR REPLACE INTO authorized_folders VALUES (?,?,?,?,?)",
@@ -495,7 +583,11 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         } finally {
             db.endTransaction()
         }
-        if (changed) com.pocketdrive.mobile.places.Places.prefs(app).edit()
+        if (reset) {
+            val preferences = BackupPreferences(app)
+            if (preferences.server == serverId) preferences.clearPendingScope()
+        }
+        if (changed || reset) com.pocketdrive.mobile.places.Places.prefs(app).edit()
             .putLong("scope_version",android.os.SystemClock.elapsedRealtimeNanos()).apply()
     }
 
@@ -522,12 +614,28 @@ class BackupStore(context: Context) : SQLiteOpenHelper(context, "media-backup.db
         }
     }
 
+    // Transfer completion predates folder-aware wire metadata. Its response
+    // belongs to the authenticated folder resolved before starting the upload.
+    private fun verifiedUploadFolder(serverId: String, wireFolder: String): String {
+        val current = scope(serverId)?.folderId.orEmpty()
+        if (wireFolder.isNotBlank() && wireFolder != current) throw IOException("Backup folder changed.")
+        return current
+    }
+
     fun saveReplica(replica: RemoteReplica) {
-        writableDatabase.execSQL(
-            "INSERT OR REPLACE INTO remote_replicas VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
-            arrayOf<Any>(replica.serverId, replica.locationId, replica.replicaId, replica.assetId,
-                replica.folderId, replica.sha256, replica.size, replica.state, replica.backedUpAt, replica.verifiedAt),
-        )
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val folderId = verifiedUploadFolder(replica.serverId, replica.folderId)
+            db.execSQL(
+                "INSERT OR REPLACE INTO remote_replicas VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+                arrayOf<Any>(replica.serverId, replica.locationId, replica.replicaId, replica.assetId,
+                    folderId, replica.sha256, replica.size, replica.state, replica.backedUpAt, replica.verifiedAt),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     companion object {

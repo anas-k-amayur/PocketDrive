@@ -12,6 +12,14 @@ Build the apps with `powershell -NoProfile -ExecutionPolicy Bypass -File .\scrip
 
 The Windows and Android physical acceptance matrix is pending.
 
+## Reconnect after reinstalling Android
+
+1. On the PC open **Overview → Reconnect reinstalled phone**. Choose the old phone, check the profile, device folder and item count, then confirm. Keep the QR private. **Pair with a new folder** creates separate history.
+2. On the phone open **Backup → Scan QR code** and confirm **Reconnect and check**. The scan replaces the old installation’s access while keeping the same Windows device, profile and backup folder.
+3. Allow access to photos and videos and choose **Check original files** if prompted. The first check can take time because the phone reads local files to compare SHA-256 hashes. Matching verified backups are skipped by ordinary backup. Connect all backup drives for the most up-to-date check.
+
+If you revoked the old pairing, choose its **Existing folder** under **Devices & Pairing** on Windows and generate a code for a new pairing. See the [recovery guide](docs/PHONE_RECOVERY.md) for limitations and troubleshooting.
+
 ## PocketDrive Places
 
 Open **Map** and choose whether to index coordinates embedded in your media. On Android allow photo location metadata when prompted. On Windows select the profile first. Use **Settings → Offline Maps** for a regional raster package and **Privacy → Photo Locations** for separate sharing and indexing choices. Use **Map → Base map** to switch between Automatic, Natural Earth and individual installed maps. Zoom in to see the bundled regional roads, rivers, lakes, boundaries and towns. For streets and buildings, open [Offline Maps](docs/OFFLINE_MAPS.md) on either platform to turn a small local OpenStreetMap XML extract into a private map or import a licensed raster MBTiles package. No online tile provider, external geocoding or API key is configured.

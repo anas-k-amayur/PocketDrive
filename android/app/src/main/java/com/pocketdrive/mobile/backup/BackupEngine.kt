@@ -38,38 +38,62 @@ class BackupEngine(
             store.upsertSingleLocation(StorageLocation.fromStorageJson(serverId, session.storage, selected = true))
         }
 
-        session.open().use { api ->
+        val scope = session.open().use { api ->
+            // Resolve the current paired folder before using any persisted
+            // manifest cursor. Device credentials can rotate on the same PC.
+            val authorized = syncFolders(api, serverId)
             // Sync full multi-location registry (graceful 404 fallback for older servers).
             syncLocations(api, serverId)
-            syncFolders(api, serverId)
 
             if (activeAvailable && activeDestId.isNotBlank()) {
-                syncLocationManifest(api, serverId, activeDestId, explicitLocationParam = false)
+                syncLocationManifest(api, serverId, activeDestId, authorized, explicitLocationParam = false)
             }
-            // Also pull incremental updates (including deletion tombstones) for other mounted drives.
+            // Recover metadata even for a disconnected drive. Cached verified
+            // records remain offline and cannot authorize a restore or deletion.
             for (loc in store.locations(serverId)) {
-                if (loc.id != activeDestId && loc.available) {
+                if (authorized != null && !loc.available && loc.health != "unconfigured") {
+                    syncLocationManifest(api, serverId, loc.id, authorized, explicitLocationParam = true, allowCached = true)
+                } else if (loc.id != activeDestId && loc.available) {
                     runCatching {
-                        syncLocationManifest(api, serverId, loc.id, explicitLocationParam = true)
+                        syncLocationManifest(api, serverId, loc.id, authorized, explicitLocationParam = true)
                     }.onFailure { error ->
                         if (error is ApiFailure && error.status == 404) return@onFailure
-                        if (error !is IOException) throw error
+                        if (error !is IOException || error is ApiFailure || error is FolderChanged) throw error
                     }
                 }
             }
+            authorized
         }
 
         if (activeDestId.isBlank()) return
-        val target = Destination(serverId, activeDestId)
+        val canReadOriginal = context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        reconcileRecords(Destination(serverId, activeDestId), media, activeAvailable, scope) {
+            if (canReadOriginal) digest(it) else null
+        }
+    }
+
+    internal fun reconcileRecords(
+        target: Destination,
+        media: List<LocalMedia>,
+        activeAvailable: Boolean,
+        scope: BackupScope?,
+        readHash: (LocalMedia) -> String?,
+    ) {
+        val serverId = target.server
+        val activeDestId = target.id
+        if (store.scope(serverId) != scope) throw FolderChanged()
         val records = store.records(target)
         val allLocations = store.locations(serverId)
         val locAvailability = allLocations.associate { it.id to it.available }
-        val allReplicas = store.allReplicas(serverId)
+        val allReplicas = store.allReplicas(serverId).filter {
+            it.folderId == scope?.folderId.orEmpty() && (it.state != "verified" || it.verifiedAt > 0)
+        }
         val deletedReplicaIds = allReplicas.filter { it.state == "deleted" }.mapTo(hashSetOf()) { it.replicaId }
         val replicasByHash = allReplicas.groupBy { it.sha256 }
         val knownSizes = allReplicas.filter { it.state == "verified" }.mapTo(hashSetOf()) { it.size }
-        val activeManifest = store.manifest(target)
-        val activeVerifiedByKey = activeManifest.filter { it.state == "verified" }.groupBy { it.key }
+        val activeManifest = store.manifest(target).filter { it.folderId == scope?.folderId.orEmpty() }
+        val activeVerifiedByHash = activeManifest.filter { it.state == "verified" && it.verified > 0 }.groupBy { it.hash }
         val activeMissingKeys = activeManifest.filter { it.state == "missing" }.mapTo(hashSetOf()) { it.key }
 
         for (item in media) {
@@ -78,15 +102,16 @@ class BackupEngine(
             val signatureChanged = previous?.remoteId != null && previous.signature != signature
             var hash = previous?.hash?.takeIf { previous.signature == signature }
             if (hash == null && item.size in knownSizes) {
-                hash = runCatching { digest(item) }.getOrNull()
+                hash = try { readHash(item) } catch (_: IOException) { null } catch (_: SecurityException) { null }
             }
 
             val matchingReplicas = hash?.let { replicasByHash[it] }
                 ?.filter { it.size == item.size }
                 .orEmpty()
             val activeVerifiedMatch = hash?.let { h ->
-                activeVerifiedByKey[item.key]?.firstOrNull { it.hash == h && it.size == item.size }
-                    ?: activeManifest.firstOrNull { it.state == "verified" && it.hash == h && it.size == item.size }
+                val candidates = activeVerifiedByHash[h].orEmpty()
+                candidates.firstOrNull { it.key == item.key && it.size == item.size }
+                    ?: candidates.firstOrNull { it.size == item.size }
             }
             val anyVerifiedMatch = matchingReplicas.firstOrNull { it.state == "verified" && locAvailability[it.locationId] == true }
                 ?: matchingReplicas.firstOrNull { it.state == "verified" }
@@ -99,7 +124,9 @@ class BackupEngine(
                 locationAvailability = locAvailability,
                 previousStatus = previous?.status,
                 hasRemoteId = previous?.remoteId != null,
-                signatureChanged = signatureChanged,
+                // A media generation or timestamp can change without changing
+                // the bytes. Only a fresh matching digest can override this.
+                signatureChanged = signatureChanged && anyVerifiedMatch == null,
                 activeDestinationAvailable = activeAvailable,
                 activeDestinationMarkedMissing = activeMarkedMissing,
             )
@@ -121,7 +148,8 @@ class BackupEngine(
                     )
                 }
                 "backed_up_offline" -> {
-                    val off = anyVerifiedMatch
+                    val off = activeVerifiedMatch?.let { match -> matchingReplicas.firstOrNull { it.replicaId == match.id } }
+                        ?: anyVerifiedMatch
                     BackupRecord(
                         item.key, signature, hash, "backed_up_offline",
                         off?.replicaId ?: previous?.remoteId,
@@ -139,22 +167,30 @@ class BackupEngine(
                     pending(item, "not_backed_up", hash).copy(backedAt = if (wasDeleted) 0L else previous.backedAt)
                 } else continue
             }
-            if (row != previous) store.save(target, row)
+            if (row != previous) store.saveReconciled(target, row, scope)
         }
     }
+
+    private class FolderChanged : IOException("Backup folder changed. Reconnect.")
 
     private fun syncLocationManifest(
         api: com.pocketdrive.mobile.transport.PocketDriveApi,
         serverId: String,
         locationId: String,
+        scope: BackupScope?,
         explicitLocationParam: Boolean,
+        allowCached: Boolean = false,
     ) {
         val target = Destination(serverId, locationId)
         var revision = store.revision(target)
-        var reconcile = true
+        var reconcile = !allowCached
         do {
-            val page = api.manifest(revision, reconcile, if (explicitLocationParam) locationId else null)
-            if (page.getString("destinationId") != target.id || !page.getBoolean("available")) break
+            val page = api.manifest(revision, reconcile, if (explicitLocationParam) locationId else null, allowCached)
+            if (page.getString("destinationId") != target.id) throw IOException("Backup destination changed.")
+            if (!page.getBoolean("available") && !(allowCached && page.optBoolean("metadataOnly"))) {
+                if (!explicitLocationParam) throw IOException("Backup destination disconnected.")
+                break
+            }
             val entries = page.getJSONArray("entries")
             val next = page.getLong("nextRevision")
             val more = page.getBoolean("hasMore")
@@ -162,7 +198,11 @@ class BackupEngine(
             val parsed = List(entries.length()) {
                 RemoteMedia.from(entries.getJSONObject(it), defaultLocationId = target.id)
             }
-            store.merge(target, parsed, next)
+            if (parsed.any { it.folderId != scope?.folderId.orEmpty() }) {
+                if (scope == store.scope(serverId)) store.upsertFolders(serverId, emptyList())
+                throw FolderChanged()
+            }
+            store.merge(target, parsed, next, scope)
             for (entry in parsed) {
                 if (entry.state == "deleted") {
                     store.markReplicaDeleted(serverId, entry.locationId.ifBlank { target.id }, entry.id, entry.deletedAt ?: System.currentTimeMillis())
@@ -194,7 +234,7 @@ class BackupEngine(
         }
     }
 
-    private fun syncFolders(api: com.pocketdrive.mobile.transport.PocketDriveApi, serverId: String) {
+    private fun syncFolders(api: com.pocketdrive.mobile.transport.PocketDriveApi, serverId: String): BackupScope? {
         try {
             val collected = mutableListOf<AuthorizedFolder>()
             var offset = 0
@@ -208,8 +248,14 @@ class BackupEngine(
                 offset += array.length()
             } while (hasMore && array.length() > 0)
             store.upsertFolders(serverId, collected)
+            val active = collected.singleOrNull() ?: throw FolderChanged()
+            return BackupScope(active.folderId, active.profileId)
         } catch (error: ApiFailure) {
             if (error.status != 404) throw error
+            // An older server with no folder support has a legacy, unscoped
+            // manifest. Do not silently downgrade a previously scoped server.
+            if (store.folders(serverId).isNotEmpty()) throw FolderChanged()
+            return null
         }
     }
 

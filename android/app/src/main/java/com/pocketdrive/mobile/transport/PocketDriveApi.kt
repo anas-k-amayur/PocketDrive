@@ -176,9 +176,11 @@ class PocketDriveApi(
     fun mediaLocations(id: String): JSONObject =
         json(request("media/${validateTransferId(id)}/locations"))
 
-    fun manifest(after: Long, reconcile: Boolean, locationId: String? = null): JSONObject {
+    fun manifest(after: Long, reconcile: Boolean, locationId: String? = null, allowCached: Boolean = false): JSONObject {
         val locQuery = locationId?.takeIf { it.isNotBlank() }?.let { "&locationId=${validateTransferId(it)}" }.orEmpty()
-        return json(request("backup/manifest?after=$after&limit=30&reconcile=$reconcile$locQuery"), reconcile)
+        require(!allowCached || locQuery.isNotEmpty())
+        val cached = if (allowCached) "&allowCached=true" else ""
+        return json(request("backup/manifest?after=$after&limit=30&reconcile=$reconcile$locQuery$cached"), reconcile)
     }
 
     fun mediaList(

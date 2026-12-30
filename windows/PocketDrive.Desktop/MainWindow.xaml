@@ -56,8 +56,13 @@
                             <Border Grid.Column="0" Style="{StaticResource Card}">
                                 <StackPanel>
                                     <TextBlock Text="Pair a phone" Style="{StaticResource SectionTitle}" />
-                                    <TextBlock Text="Connect both devices to a reachable local network, then scan this QR code in PocketDrive on Android."
+                                    <TextBlock Text="Connect both devices to the same local network. Scan the code with PocketDrive on Android."
                                                Style="{StaticResource SubtleText}" />
+                                    <StackPanel x:Name="RecoveryPanel" Visibility="Collapsed" Margin="0,12,0,0">
+                                        <Button Content="Reconnect reinstalled phone" Click="Recover_Click" Style="{StaticResource PrimaryButton}"
+                                                HorizontalAlignment="Left" x:Name="RecoverButton" IsEnabled="False" />
+                                        <TextBlock Text="Use the previous profile and folder to find existing backups." Style="{StaticResource SubtleText}" />
+                                    </StackPanel>
                                     <Grid Margin="0,12,0,10" Height="240">
                                         <Image x:Name="PairingQr" Width="240" Height="240" Stretch="Uniform"
                                                RenderOptions.BitmapScalingMode="NearestNeighbor"
@@ -68,7 +73,7 @@
                                     </Grid>
                                     <TextBlock x:Name="PairingStatus" Style="{StaticResource SubtleText}" AutomationProperties.LiveSetting="Polite" />
                                     <WrapPanel Margin="0,8,0,0">
-                                        <Button x:Name="PairButton" Content="Generate new QR code" Click="NewQr_Click" IsEnabled="False"
+                                        <Button x:Name="PairButton" Content="Pair with a new folder" Click="NewQr_Click" IsEnabled="False"
                                                 Style="{StaticResource PrimaryButton}" />
                                         <Button Content="Advanced pairing…" Click="OpenDevices_Click" />
                                     </WrapPanel>

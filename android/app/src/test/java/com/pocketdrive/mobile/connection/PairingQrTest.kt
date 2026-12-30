@@ -12,6 +12,23 @@ class PairingQrTest {
         assertEquals(listOf("https://192.168.44.2:47821/", "https://10.0.0.3:47821/"), qr.endpoints)
         assertEquals("Android Backup PC", qr.name)
         assertEquals(1200L, qr.expiresAt)
+        assertEquals(false, qr.recovery)
+    }
+
+    @Test fun recoveryRequiresExplicitModeAndStillValidatesPinAndExpiry() {
+        val recovery = payload().put("pairingMode","recover")
+        val parsed = PairingQr.parse(recovery.toString(),now=1000)
+        assertEquals(true, parsed.recovery)
+        assertEquals(PairingQr.parse(payload().toString(),now=1000).endpoints,parsed.endpoints)
+        assertThrows(IllegalArgumentException::class.java) { PairingQr.parse(recovery.toString(),now=1200) }
+        assertThrows(IllegalArgumentException::class.java) {
+            PairingQr.parse(recovery.put("certificateFingerprint","invalid").toString(),now=1000)
+        }
+        for (mode in listOf("",false,"Recover","renew",JSONObject.NULL)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PairingQr.parse(payload().put("pairingMode",mode).toString(),now=1000)
+            }
+        }
     }
 
     @Test fun rejectsExpiredOrUnsupportedCodes() {

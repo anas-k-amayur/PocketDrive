@@ -14,3 +14,7 @@ The network association is configured in the operating system. The Windows liste
 ## Places
 
 The opt-in [Places architecture](PLACES_ARCHITECTURE.md) extends both databases to version 5. Transfer finalization wakes indexing independently of thumbnail generation. Photos, gallery exclusion rules, deletion consent, and verified backup data retain their existing owners. The authenticated route group supports optional revision sync and paired map downloads. See [database notes](DATABASE.md), [privacy](LOCATION_PRIVACY.md) and the [Windows and Android guide](PLACES_GUIDE.md).
+
+## Phone recovery
+
+[Recovery](PHONE_RECOVERY.md) uses a PC-authorized, single-use QR that rotates the credential of a chosen active device. This preserves the database identity and its existing folder. Unpaired clients cannot enumerate previous users. See the [wire contract](../protocol/pairing.md). Android refreshes the authenticated folder before reading a manifest cursor. A confirmed change of assignment invalidates cached status and queued work for that server. Disconnects leave cached records in place. SHA-256 comparisons happen on the phone before ordinary upload selection. The server can return known replicas for an offline drive without marking them available.

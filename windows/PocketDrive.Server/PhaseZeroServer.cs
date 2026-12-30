@@ -170,6 +170,9 @@ public sealed class PhaseZeroServer : IAsyncDisposable
     public string CreatePairingCode() => CreatePairingSession().Token;
     public PairingSession CreatePairingSession(Guid? targetFolderId = null, Guid? targetProfileId = null) =>
         pairing.CreateSession(targetFolderId, targetProfileId);
+    public PairingSession CreateRecoverySession(Guid deviceId, Guid expectedFolderId, Guid expectedProfileId) =>
+        pairing.CreateSession(expectedFolderId, expectedProfileId, deviceId);
+    public void CancelPairingSession() => pairing.CancelSession();
     public bool HasActivePairingSession => pairing.HasActiveSession;
     public IReadOnlyList<TrustedDevice> GetTrustedDevices(bool includeRevoked = false) => pairing.GetTrustedDevices(includeRevoked);
     public bool RevokeDevice(Guid deviceId) => pairing.RevokeDevice(deviceId);
@@ -469,9 +472,10 @@ public sealed class PhaseZeroServer : IAsyncDisposable
 
         trusted.MapGet("/backup/status", (HttpContext context) => media.Status(Auth(context).ActiveFolderId));
         trusted.MapGet("/backup/history", (HttpContext context) => media.History(Auth(context).ActiveFolderId));
-        trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile, Guid? locationId) =>
+        trusted.MapGet("/backup/manifest", (HttpContext context, long? after, int? limit, bool? reconcile, Guid? locationId, bool? allowCached) =>
             media.Manifest(Auth(context).ActiveFolderId, after ?? 0, limit ?? 250, includeMissing: true,
-                reconcile ?? true, context.RequestAborted, locationIdFilter: locationId));
+                reconcile ?? true, context.RequestAborted, locationIdFilter: locationId,
+                allowCached: allowCached == true && locationId.HasValue));
         trusted.MapPost("/backup/verify", async (HttpContext context) =>
         {
             LimitJsonBody(context);

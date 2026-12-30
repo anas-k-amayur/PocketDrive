@@ -11,12 +11,16 @@ data class PairingQr(
     val token: String,
     val expiresAt: Long,
     val fingerprint: String,
+    val recovery: Boolean = false,
 ) {
     companion object {
         fun parse(text: String, now: Long = Instant.now().epochSecond): PairingQr {
             require(text.length <= 4096) { "This QR code is too large." }
             val data = JSONObject(text)
             require(data.getInt("protocolVersion") == 1) { "This PocketDrive QR version is unsupported." }
+            // Never treat an unknown mode as consent to replace an existing credential.
+            val recovery = data.has("pairingMode")
+            require(!recovery || data.opt("pairingMode") == "recover") { "Unsupported PocketDrive pairing mode." }
             val id = data.getString("serverId")
             require(UUID.fromString(id).toString() == id.lowercase()) { "Invalid PocketDrive server ID." }
             val name = data.getString("serverName")
@@ -36,7 +40,7 @@ data class PairingQr(
                 require(isLocal(host)) { "The QR code contains an invalid local network address." }
                 "https://$host:$port/"
             }.distinct()
-            return PairingQr(id, name, endpoints, token, expiry, fingerprint)
+            return PairingQr(id, name, endpoints, token, expiry, fingerprint, recovery)
         }
 
         private fun isLocal(host: String): Boolean {

@@ -6,6 +6,7 @@ import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
 import javax.net.ssl.SSLException
@@ -121,6 +122,21 @@ class PocketDriveApiTest {
                 assertEquals("Anas", flds.getJSONArray("folders").getJSONObject(0).getString("profileName"))
                 val status = api.inspect(transferId)
                 assertEquals(locId, status.destinationId)
+            }
+        }
+    }
+
+    @Test
+    fun `cached manifest requires a specific drive and preserves offline status`() {
+        withServer { server, certificate ->
+            val drive = "33333333-3333-4333-8333-333333333333"
+            server.enqueue(json("""{"destinationId":"$drive","available":false,"metadataOnly":true,"nextRevision":5,"hasMore":false,"entries":[]}"""))
+            PocketDriveApi(server.url("/"), fingerprint(certificate), null, "b".repeat(64)).use { api ->
+                assertTrue(runCatching { api.manifest(0,false,allowCached=true) }.isFailure)
+                val result = api.manifest(0,false,drive,allowCached=true)
+                assertTrue(result.getBoolean("metadataOnly"))
+                assertTrue(!result.getBoolean("available"))
+                assertTrue(server.takeRequest().path!!.endsWith("locationId=$drive&allowCached=true"))
             }
         }
     }

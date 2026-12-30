@@ -8,6 +8,7 @@ using PocketDrive.Server;
 using System.IO;
 using System.Net;
 using System.Diagnostics;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 internal static class Program
@@ -109,6 +110,27 @@ internal static class Program
             var first = server.CreateProfile("First");
             var second = server.CreateProfile("Second");
             var folder = server.CreateFolder(first.ProfileId, "Synthetic");
+            var previous = new TrustedDevice("Synthetic handset", DateTimeOffset.UtcNow, Guid.NewGuid(),
+                folder.FolderId, folder.DisplayName, first.ProfileId, first.DisplayName);
+            var choices = PhoneRecovery.Candidates([previous, previous with { RevokedAt = DateTimeOffset.UtcNow },
+                previous with { ProfileId = second.ProfileId }], [folder]);
+            Check(choices.Length == 1 && choices.Single().Device == previous &&
+                PhoneRecovery.Candidates([previous], [folder with { Archived = true }]).Length == 0,
+                "Recovery must list active pairings in their original profile and folder.");
+            var session = server.CreatePairingSession();
+            using (var normal = JsonDocument.Parse(PairingQrPayload.Encode(server, ["192.168.0.1"], session, false)))
+            using (var recovery = JsonDocument.Parse(PairingQrPayload.Encode(server, ["192.168.0.1"], session, true)))
+            {
+                Check(!normal.RootElement.TryGetProperty("pairingMode", out _) &&
+                    recovery.RootElement.GetProperty("pairingMode").GetString() == "recover",
+                    "Recovery mode must only be included in recovery QR codes.");
+                var fields = new HashSet<string> { "protocolVersion", "serverId", "serverName", "endpoints", "port",
+                    "pairingToken", "expiresAt", "certificateFingerprint", "pairingMode" };
+                Check(fields.SetEquals(recovery.RootElement.EnumerateObject().Select(p => p.Name)),
+                    "Local recovery context must stay off the wire.");
+            }
+            server.CancelPairingSession();
+            Check(!server.HasActivePairingSession, "Clearing a QR must invalidate it.");
             var disk = server.ConfigureStorage(root.CreateSubdirectory("backups").FullName);
             server.Places.Configure(first.ProfileId, new PlacesSettings(Enabled: true, Paused: true));
             var size = benchmark ? 100000 : 48;

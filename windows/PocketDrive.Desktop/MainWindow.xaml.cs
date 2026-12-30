@@ -4,7 +4,6 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
@@ -65,6 +64,7 @@ public partial class MainWindow : Window
         StoragePage.Changed += OnStorageChanged;
         DevicesPage.Changed += OnChildDataChanged;
         DevicesPage.RequestNewQr += (folderId, profileId) => ShowNewQr(folderId, profileId);
+        DevicesPage.RequestRecovery += Reconnect;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
@@ -143,6 +143,8 @@ public partial class MainWindow : Window
     {
         if (_closing || _server is not { } server)
             return;
+        if (_qrExpiresAt.HasValue)
+            ClearQr("Pairing settings changed. Choose a phone or generate a fresh code.");
         if (_activeTab == "gallery")
             GalleryPage.RefreshAll();
         if (_dashboardRefresh.IsCompleted)
@@ -173,38 +175,99 @@ public partial class MainWindow : Window
             .Where(address => IPAddress.Any.Equals(_options.ListenAddress) || _options.ListenAddress.Equals(address.Address))
             .ToArray();
         var changed = !_addresses.SequenceEqual(addresses);
-        _addresses = addresses;
+        if (changed) _addresses = addresses;
         Addresses.ItemsSource = addresses;
         AddressStatus.Text = addresses.Length == 0
             ? "No usable local IPv4 address. Join a private Wi-Fi network or hotspot to pair a phone."
             : "Private IPv4 interfaces";
         PairButton.IsEnabled = addresses.Length > 0;
+        RecoverButton.IsEnabled = PairButton.IsEnabled;
         if (addresses.Length == 0)
             ClearQr("Waiting for a local network");
-        else if (changed)
-            ShowNewQr();
+        else if (changed && _server is { } server)
+        {
+            ClearQr("Choose a phone to reconnect or pair with a new folder.");
+            try
+            {
+                // Never silently replace a targeted code with one for a new
+                // folder, including after a hotspot or interface change.
+                if (server.GetTrustedDevices(includeRevoked: true).Count == 0 &&
+                    server.ListFolders(includeArchived: true).Count == 0)
+                    ShowNewQr();
+            }
+            catch (Exception) { ClearQr("Could not check existing pairings. Generate a code when ready."); }
+        }
     }
 
     private void NewQr_Click(object sender, RoutedEventArgs args) => ShowNewQr();
 
-    private void ShowNewQr(Guid? targetFolderId = null, Guid? targetProfileId = null)
+    private void Recover_Click(object sender, RoutedEventArgs args) => Reconnect(null);
+
+    private void Reconnect(TrustedDevice? previous)
     {
-        if (_server is not { } server || _addresses.Count == 0)
-            return;
+        if (_server is not { } server || _addresses.Count == 0 || _closing) return;
+        var addresses = _addresses;
+        ClearQr("Choose the previous pairing to reconnect a reinstalled phone.");
         try
         {
-            var session = server.CreatePairingSession(targetFolderId, targetProfileId);
-            var payload = JsonSerializer.Serialize(new
+            var profiles = server.ListProfiles().Select(p => p.ProfileId).ToHashSet();
+            var choices = PhoneRecovery.Candidates(server.GetTrustedDevices(),
+                server.ListFolders().Where(f => profiles.Contains(f.ProfileId)));
+            if (choices.Length == 0)
             {
-                protocolVersion = PhaseZeroServer.ProtocolVersion,
-                serverId = server.ServerId,
-                serverName = server.ServerName,
-                endpoints = _addresses.Take(MaxQrEndpoints).Select(address => address.Address.ToString()).ToArray(),
-                port = server.Port,
-                pairingToken = session.Token,
-                expiresAt = session.ExpiresAt.ToUnixTimeSeconds(),
-                certificateFingerprint = server.CertificateFingerprint
-            });
+                MessageBox.Show(this, "No active pairing is available. To add a separate pairing to an existing folder, use Devices & Pairing.",
+                    "Reconnect reinstalled phone");
+                return;
+            }
+            var selected = previous == null ? PhoneRecovery.Choose(this, choices) : choices.FirstOrDefault(c =>
+                c.Device.DeviceId == previous.DeviceId && c.Folder.FolderId == previous.ActiveFolderId &&
+                c.Folder.ProfileId == previous.ProfileId);
+            if (selected == null)
+            {
+                if (previous != null) ClearQr("This pairing changed. Refresh Devices & Pairing and try again.");
+                return;
+            }
+            if (!ReferenceEquals(addresses, _addresses) || _closing) return;
+            if (MessageBox.Show(this, $"{selected.Description}\n\n" +
+                "When the new installation activates this code, it replaces the previous phone’s access. " +
+                "The scanning phone can back up, browse, restore and delete backups in this folder. " +
+                "Existing photos and backups stay in place.\n\nGenerate a recovery code for this phone?",
+                "Confirm replacement access", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                != MessageBoxResult.Yes) return;
+            if (ReferenceEquals(addresses, _addresses) && !_closing) ShowNewQr(recovery: selected);
+        }
+        catch (Exception) { ClearQr("Could not confirm the previous pairing. Try again."); }
+    }
+
+    private void ShowNewQr(Guid? targetFolderId = null, Guid? targetProfileId = null, PhoneRecovery? recovery = null)
+    {
+        if (_server is not { } server || _addresses.Count == 0 || _closing)
+            return;
+        ClearQr("Preparing a new code…");
+        try
+        {
+            PairingSession session;
+            string purpose;
+            if (recovery != null)
+            {
+                purpose = $"Replace access for {recovery.Device.Name} · {recovery.Target}";
+                session = server.CreateRecoverySession(recovery.Device.DeviceId, recovery.Folder.FolderId, recovery.Folder.ProfileId);
+            }
+            else if (targetFolderId is Guid folderId)
+            {
+                var folder = server.ListFolders().Single(f => f.FolderId == folderId);
+                purpose = $"Separate pairing · Existing folder {folder.ProfileName} / {folder.DisplayName}";
+                session = server.CreatePairingSession(targetFolderId: folderId, targetProfileId: folder.ProfileId);
+            }
+            else
+            {
+                var profiles = server.ListProfiles();
+                var profile = targetProfileId is Guid id ? profiles.Single(p => p.ProfileId == id) : profiles.MinBy(p => p.CreatedAt)!;
+                purpose = $"New device folder · {profile.DisplayName}";
+                session = server.CreatePairingSession(targetProfileId: profile.ProfileId);
+            }
+            var endpoints = _addresses.Take(MaxQrEndpoints).Select(address => address.Address.ToString()).ToArray();
+            var payload = PairingQrPayload.Encode(server, endpoints, session, recovery != null);
             using var data = QRCodeGenerator.GenerateQrCode(payload, QRCodeGenerator.ECCLevel.M);
             using var image = new PngByteQRCode(data);
             using var stream = new MemoryStream(image.GetGraphic(pixelsPerModule: 6));
@@ -215,20 +278,21 @@ public partial class MainWindow : Window
             bitmap.EndInit();
             bitmap.Freeze();
             _qrExpiresAt = session.ExpiresAt;
-            var status = $"Single use · Expires at {session.ExpiresAt.LocalDateTime:t}";
+            var status = $"{purpose}\nSingle use · Expires at {session.ExpiresAt.LocalDateTime:t}";
             PairingQr.Source = bitmap;
             PairingPlaceholder.Visibility = Visibility.Collapsed;
             PairingStatus.Text = status;
             DevicesPage.UpdateQr(bitmap, status, "", true);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            MessageBox.Show(this, ex.Message, "Could not create QR code", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ClearQr("Could not create a QR code. Check the pairing and folder, then try again.");
         }
     }
 
     private void ClearQr(string message)
     {
+        _server?.CancelPairingSession();
         _qrExpiresAt = null;
         PairingQr.Source = null;
         PairingStatus.Text = "";
@@ -246,7 +310,10 @@ public partial class MainWindow : Window
             if (DateTimeOffset.UtcNow >= expiry)
                 ClearQr("QR code expired. Generate a new code to pair a phone.");
             else if (!server.HasActivePairingSession)
-                ClearQr("QR code used. Generate a new code to pair another phone.");
+            {
+                ClearQr("This code is no longer active. Check Devices & Pairing for connected phones.");
+                DevicesPage.Refresh();
+            }
         }
         if (_dashboardRefresh.IsCompleted && _destinationChange.IsCompleted)
             _dashboardRefresh = RefreshDashboardAsync(server, refreshDiskHealth: false);
@@ -273,6 +340,7 @@ public partial class MainWindow : Window
 
             var now = DateTimeOffset.Now;
             DeviceStatus.Visibility = snapshot.Devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            RecoveryPanel.Visibility = snapshot.Devices.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             Devices.ItemsSource = snapshot.Devices.Select(device =>
             {
                 var status = device.LastSeen is not { } lastSeen
