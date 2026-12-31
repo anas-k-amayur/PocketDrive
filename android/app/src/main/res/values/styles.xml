@@ -1,8 +1,8 @@
 <resources>
     <style name="Theme.PocketDrive" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:colorAccent">#216447</item>
+        <item name="android:colorAccent">#5046C7</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:windowBackground">#FAFAF8</item>
+        <item name="android:windowBackground">#F7F8FD</item>
     </style>
 </resources>

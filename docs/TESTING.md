@@ -32,6 +32,8 @@ Run the scenarios with both devices on an existing Wi-Fi network and repeat pair
 | Scenario | What to verify on the devices |
 | --- | --- |
 | Disconnected gallery | Stop Windows. Open Android Photos and Albums, including after a phone restart. Confirm local viewing, filters and retained status and that local-only media remains visible. |
+| Android navigation | Swipe between tabs and return to the same grid position. Pan the map, scroll the filters, adjust an album switch, pinch the grid and select items. None of these gestures should change tabs. Check portrait and landscape in both themes. |
+| Local viewer gestures | Swipe between two synthetic photos and a video, including at the ends of the list. Check play and seek. Pan a zoomed photo, double-tap to fit it and swipe down to close. Confirm that no swipe opens a deletion prompt. |
 | First connection | Launch Windows, scan its QR and verify storage and cached status refresh. Try an expired QR and an unreachable network. |
 | First backup | Upload selected photos and videos. Compare synthetic originals against Windows files with SHA-256 and verify indicators only change after completion. |
 | New offline media | Capture synthetic media while disconnected. Confirm it is pending and verified existing items retain their cached state. |

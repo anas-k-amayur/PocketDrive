@@ -6,9 +6,13 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.TextUtils
 import android.text.format.DateFormat
 import android.text.format.Formatter
 import android.view.View
@@ -17,7 +21,9 @@ import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import com.google.zxing.integration.android.IntentIntegrator
 import com.pocketdrive.mobile.backup.AuthorizedFolder
 import com.pocketdrive.mobile.backup.AutomaticBackup
@@ -50,7 +56,11 @@ import com.pocketdrive.mobile.connection.ConnectedServer
 import com.pocketdrive.mobile.connection.PairingQr
 import com.pocketdrive.mobile.connection.QrScannerActivity
 import com.pocketdrive.mobile.connection.ServerConnection
+import com.pocketdrive.mobile.gallery.GalleryColors
 import com.pocketdrive.mobile.gallery.LocalMedia
+import com.pocketdrive.mobile.gallery.dp
+import com.pocketdrive.mobile.gallery.ripple
+import com.pocketdrive.mobile.gallery.rounded
 import com.pocketdrive.mobile.transport.ApiFailure
 import org.json.JSONException
 import java.util.Date
@@ -65,33 +75,33 @@ class BackupPanel(private val activity: Activity) {
     private val engine = BackupEngine(activity, store, thumbCache)
     private val tasks = Executors.newSingleThreadExecutor()
     private val clock = Handler(Looper.getMainLooper())
-    private val connectionLabel = TextView(activity)
-    private val reconnect = Button(activity).apply { setText(R.string.backup_reconnect_pc); setOnClickListener { refresh() } }
-    private val recoveryHelp = button(activity.getString(R.string.backup_reinstalled)) {
-        AlertDialog.Builder(activity)
-            .setTitle(R.string.backup_recovery_title)
-            .setMessage(R.string.backup_recovery_help)
-            .setPositiveButton(R.string.backup_recovery_scan) { _, _ -> scanCode() }
-            .setNegativeButton(android.R.string.cancel,null).show()
+    private val colors = GalleryColors(activity)
+    private var details: LinearLayout? = null
+    var onOpenBackup: () -> Unit = {}
+    private val statusDot = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setSize(activity.dp(8), activity.dp(8))
     }
-    private val recoveryProgress = ProgressBar(activity,null,android.R.attr.progressBarStyleHorizontal).apply {
-        isIndeterminate = true
-        visibility = View.GONE
-    }
-    private val scan = Button(activity).apply { setText(R.string.backup_recovery_scan); setOnClickListener { scanCode() } }
-    val header: View = column().apply {
-        addView(connectionLabel)
-        addView(recoveryProgress)
-        addView(LinearLayout(activity).apply {
-            addView(reconnect)
-            addView(recoveryHelp)
-            addView(scan)
-        })
+    val header = Button(activity).apply {
+        textSize = 14f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        isAllCaps = false
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
+        maxWidth = context.dp(144)
+        height = context.dp(48)
+        stateListAnimator = null
+        setTextColor(colors.accent)
+        setCompoundDrawablesRelativeWithIntrinsicBounds(statusDot, null, null, null)
+        compoundDrawablePadding = context.dp(8)
+        background = InsetDrawable(ripple(colors.selected, context.dp(20), colors.accent),
+            0, context.dp(6), 0, context.dp(6))
+        setPadding(context.dp(14), 0, context.dp(14), 0)
+        setOnClickListener { (details?.parent as? ScrollView)?.smoothScrollTo(0, 0) ?: onOpenBackup() }
     }
 
     var onChanged: (() -> Unit)? = null
     var onMediaRestored: (() -> Unit)? = null
-    private var details: LinearLayout? = null
     private var media = emptyList<LocalMedia>()
     private var records = mutableMapOf<String, BackupRecord>()
     private var knownLocations = emptyList<StorageLocation>()
@@ -108,6 +118,12 @@ class BackupPanel(private val activity: Activity) {
     @Volatile private var active = false
     @Volatile private var closed = false
     private var statusMessage = ""
+        set(value) {
+            if (value.isNotBlank() && value != field && active && details == null) {
+                Toast.makeText(activity, value, Toast.LENGTH_LONG).show()
+            }
+            field = value
+        }
     private var busy = false
     private var recoveryPending = false
     private var liveSnapshot: TransferSnapshot = TransferSessionHub.snapshot
@@ -669,33 +685,47 @@ class BackupPanel(private val activity: Activity) {
         }
     }
 
-    fun dashboard(): View = ScrollView(activity).apply {
-        details = column().also { addView(it) }
-        drawDashboard()
+    fun dashboard(): View = object : ScrollView(activity) {
+        init {
+            details = column().also { addView(it) }
+            drawDashboard()
+        }
+
+        override fun onDetachedFromWindow() {
+            if (details?.parent === this) details = null
+            super.onDetachedFromWindow()
+        }
     }
 
     fun settings(): View = column().apply {
-            addView(CheckBox(activity).apply {
-                text = "Automatic backup"
-                isChecked = preferences.automatic
-                setOnCheckedChangeListener { _, enabled ->
-                    fun change() {
-                        preferences.automatic = enabled
-                        AutomaticBackup.schedule(activity, preferences)
-                        if (enabled) refresh()
-                    }
-                    if (enabled) withOriginalPermission(::change) else change()
-                }
-            })
-            addView(CheckBox(activity).apply {
-                text = "Automatic backup only while charging"
-                isChecked = preferences.charging
-                setOnCheckedChangeListener { _, enabled ->
-                    preferences.charging = enabled
+        background = rounded(colors.card, activity.dp(20))
+        addView(Switch(activity).apply {
+            minHeight = context.dp(52)
+            switchPadding = context.dp(12)
+            setTextColor(colors.text)
+            text = "Automatic backup"
+            isChecked = preferences.automatic
+            setOnCheckedChangeListener { _, enabled ->
+                fun change() {
+                    preferences.automatic = enabled
                     AutomaticBackup.schedule(activity, preferences)
+                    if (enabled) refresh()
                 }
-            })
-            addView(button("Folder backup settings") { chooseAlbums() })
+                if (enabled) withOriginalPermission(::change) else change()
+            }
+        })
+        addView(Switch(activity).apply {
+            minHeight = context.dp(52)
+            switchPadding = context.dp(12)
+            setTextColor(colors.text)
+            text = "Automatic backup only while charging"
+            isChecked = preferences.charging
+            setOnCheckedChangeListener { _, enabled ->
+                preferences.charging = enabled
+                AutomaticBackup.schedule(activity, preferences)
+            }
+        })
+        addView(button("Folder backup settings") { chooseAlbums() })
     }
 
     fun onPermissionResult(requestCode: Int, grantResults: IntArray): Boolean {
@@ -768,7 +798,6 @@ class BackupPanel(private val activity: Activity) {
 
     private fun recover(qr: PairingQr) {
         if (closed) return
-        recoveryProgress.visibility = View.VISIBLE
         submit {
             val locked = BackupEngine.operations.tryLock()
             try {
@@ -807,7 +836,7 @@ class BackupPanel(private val activity: Activity) {
                 }
             } finally {
                 if (locked) BackupEngine.operations.unlock()
-                ui { recoveryPending = false; recoveryProgress.visibility = View.GONE }
+                ui { recoveryPending = false }
             }
         }
     }
@@ -947,35 +976,58 @@ class BackupPanel(private val activity: Activity) {
 
     private fun redraw() {
         val connected = session
-        val storage = connected?.storage ?: preferences.storage
-        val activeAvailable = connected?.storage?.optBoolean("available") == true
-        val offlineBacked = media.count { status(it) == "backed_up_offline" }
-        val pending = media.count { status(it) !in setOf("backed_up", "backed_up_offline") }
-        val backup = records.values.maxOfOrNull { it.backedAt } ?: 0
-        val freeBytes = storage?.let { if (it.has("freeBytes") && !it.isNull("freeBytes")) it.optLong("freeBytes") else null }
-        val capBytes = storage?.let { if (it.has("capacityBytes") && !it.isNull("capacityBytes")) it.optLong("capacityBytes") else null }
-        val summary = mutableListOf(
-            if (connected == null) "System not connected" else "Connected to ${connected.trusted.name}",
-            if (connected == null) "Last connection ${date(preferences.lastConnection)} · Cached backup status"
-            else if (activeAvailable) BackupStatusRollup.formatCapacity(freeBytes, capBytes, true, ::bytes)
-            else "Backup destination unavailable (${storage?.optString("name").orEmpty()})",
-            "$pending pending" + (if (offlineBacked > 0) " · $offlineBacked backed up offline" else "") + " · Last backup ${date(backup)}",
-        )
-        activeProgressSummary()?.let { summary += it }
-        if (statusMessage.isNotBlank()) summary += statusMessage
-        connectionLabel.text = summary.joinToString("\n")
-        reconnect.isEnabled = !busy
-        val unpaired = connected == null && preferences.lastConnection == 0L
-        recoveryHelp.visibility = if (unpaired) View.VISIBLE else View.GONE
-        recoveryHelp.isEnabled = !busy
-        reconnect.visibility = if (connected == null && !unpaired) View.VISIBLE else View.GONE
-        scan.isEnabled = !busy
+        val available = connected?.storage?.optBoolean("available") == true
+        header.text = when {
+            recoveryPending -> "Checking…"
+            liveSnapshot.isRunning -> "Backup ${liveSnapshot.progressPercent()}%"
+            connected == null && preferences.lastConnection == 0L -> "Connect"
+            connected == null -> "Offline"
+            !available -> "Drive offline"
+            else -> "Connected"
+        }
+        statusDot.setColor(when {
+            available -> if (colors.dark) 0xFF68DDB1.toInt() else 0xFF0B7857.toInt()
+            connected != null -> if (colors.dark) 0xFFFFC875.toInt() else 0xFFA94C10.toInt()
+            else -> colors.accent
+        })
+        header.contentDescription = "${header.text}. Open backup and connection details"
         drawDashboard()
     }
 
+    private fun connectionCard() = card().apply {
+        val connected = session
+        val unpaired = connected == null && preferences.lastConnection == 0L
+        addView(heading(when {
+            unpaired -> "Connect your PC"
+            connected == null -> "PC offline"
+            else -> "Connected to ${connected.trusted.name}"
+        }))
+        addView(label(when {
+            unpaired -> "Join the same Wi-Fi or hotspot, then scan the code shown in PocketDrive on Windows."
+            connected == null -> "Last connection ${date(preferences.lastConnection)} · Cached backup status"
+            !connected.storage.optBoolean("available") -> "Backup destination unavailable"
+            else -> connected.storage.optString("name")
+        }, 14f))
+        if (recoveryPending) addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+        })
+        if (statusMessage.isNotBlank()) addView(label(statusMessage, 14f))
+        if (connected == null && !unpaired) {
+            addView(button(activity.getString(R.string.backup_reconnect_pc), !busy, primary = true) { refresh() })
+        }
+        addView(button(activity.getString(R.string.backup_recovery_scan), !busy, primary = unpaired) { scanCode() })
+        if (unpaired) addView(button(activity.getString(R.string.backup_reinstalled), !busy) {
+            AlertDialog.Builder(activity)
+                .setTitle(R.string.backup_recovery_title)
+                .setMessage(R.string.backup_recovery_help)
+                .setPositiveButton(R.string.backup_recovery_scan) { _, _ -> scanCode() }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        })
+    }
+
     private fun drawDashboard() {
-        val container = details ?: return
-        container.removeAllViews()
+        val page = details ?: return
+        page.removeAllViews()
         val available = session?.storage?.optBoolean("available") == true
         val storage = session?.storage ?: preferences.storage
         val backedLive = media.count { status(it) == "backed_up" }
@@ -985,29 +1037,55 @@ class BackupPanel(private val activity: Activity) {
         val offlineIncluded = media.filter { status(it) == "backed_up_offline" && preferences.albumEnabled(it.albumKey) }
         val failed = pendingIncluded.filter { status(it) == "failed" }
         val videos = media.count { it.isVideo }
-        container.addView(label("Backup", 24f))
+        page.addView(heading("Backup", 26f))
+        val connection = connectionCard()
+        page.addView(connection)
         if (session!=null && !originalPermission()) {
-            container.addView(label(activity.getString(R.string.backup_recovery_permission),14f))
-            container.addView(button(activity.getString(R.string.backup_recovery_allow), !busy) {
+            connection.addView(label(activity.getString(R.string.backup_recovery_permission),14f))
+            connection.addView(button(activity.getString(R.string.backup_recovery_allow), !busy) {
                 withOriginalPermission { refresh() }
             })
         }
+        val summary = card()
+        page.addView(summary)
+        summary.addView(heading("Your library"))
         if (knownFolders.isNotEmpty()) {
             val f = knownFolders.first()
-            container.addView(label("Folder: ${f.profileName} / ${f.displayName}", 14f))
+            summary.addView(label("Folder: ${f.profileName} / ${f.displayName}", 14f))
         }
-        container.addView(label(
-            "${media.size - videos} photos · $videos videos\n" +
-                "$backedLive backed up (available) · $backedOffline backed up (drive offline)\n" +
-                "${pendingIncluded.size} pending in included folders · ${pendingAll.size - pendingIncluded.size} skipped (excluded)\n" +
-                "${failed.size} failed · ${bytes(pendingIncluded.sumOf { it.size })} pending",
-        ))
-        container.addView(label("Folders: ${folderInclusionSummary()}", 13f))
-        container.addView(label("Last backup ${date(records.values.maxOfOrNull { it.backedAt } ?: 0L)}"))
+        summary.addView(label("${media.size - videos} photos · $videos videos"))
+        if (media.isNotEmpty()) {
+            summary.addView(LinearLayout(activity).apply {
+                background = rounded(colors.inset, context.dp(14))
+                setPadding(0, context.dp(10), 0, context.dp(10))
+                fun metric(count: Int, title: String) {
+                    addView(LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(label(count.toString(), 20f).apply {
+                            gravity = android.view.Gravity.CENTER
+                            setTextColor(colors.accent)
+                            typeface = Typeface.DEFAULT_BOLD
+                        })
+                        addView(label(title, 12f).apply { gravity = android.view.Gravity.CENTER })
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                metric(backedLive, "Backed up")
+                metric(backedOffline, "Backed up\ndrive offline")
+                metric(pendingIncluded.size, "Pending")
+            })
+            summary.addView(label("${bytes(pendingIncluded.sumOf { it.size })} pending in included folders", 14f))
+            val skipped = pendingAll.size - pendingIncluded.size
+            if (skipped > 0 || failed.isNotEmpty()) {
+                summary.addView(label("${failed.size} failed · $skipped skipped (excluded)", 14f))
+            }
+            summary.addView(label(folderInclusionSummary(), 14f))
+        }
+        val lastBackup = records.values.maxOfOrNull { it.backedAt } ?: 0L
+        if (lastBackup > 0L) summary.addView(label("Last backup ${date(lastBackup)}", 14f))
         storage?.let {
             val free = if (it.has("freeBytes") && !it.isNull("freeBytes")) it.optLong("freeBytes") else null
             val cap = if (it.has("capacityBytes") && !it.isNull("capacityBytes")) it.optLong("capacityBytes") else null
-            container.addView(label("${it.optString("name")}\n${BackupStatusRollup.formatCapacity(free, cap, available, ::bytes)}"))
+            summary.addView(label("${it.optString("name")}\n${BackupStatusRollup.formatCapacity(free, cap, available, ::bytes)}"))
         }
         if (knownLocations.isNotEmpty()) {
             val locLines = knownLocations.joinToString("\n") { loc ->
@@ -1015,8 +1093,11 @@ class BackupPanel(private val activity: Activity) {
                 val activeTag = if (loc.isSelected) " [Active]" else ""
                 "• ${loc.friendlyMount()}$activeTag — $stateLabel"
             }
-            container.addView(label("Known storage locations:\n$locLines", 13f))
+            summary.addView(label("Known storage locations:\n$locLines", 13f))
         }
+        val container = card()
+        page.addView(container)
+        container.addView(heading("Transfers"))
         if (liveSnapshot.isRunning || liveSnapshot.phase == TransferSessionPhase.PAUSED) {
             val prefix = liveSnapshot.scopeLabel ?: activeScopeLabel ?: "Backing up"
             val name = liveSnapshot.currentFileName?.let { " · $it" }.orEmpty()
@@ -1052,23 +1133,25 @@ class BackupPanel(private val activity: Activity) {
             container.addView(label(speedText))
         }
         val hasPausedOrQueued = records.values.any { it.status in BackupStatus.PENDING_QUEUE_STATES }
-        container.addView(button("Back up now (included folders)", available && !busy) { backupNow() })
+        container.addView(button("Back up now (included folders)", available && !busy, primary = true) { backupNow() })
         if (offlineIncluded.isNotEmpty()) {
             container.addView(button("Copy ${offlineIncluded.size} offline-backed items to active location", available && !busy) {
                 backup(offlineIncluded.map { it.key })
             })
         }
-        container.addView(button("Pause backup", (liveSnapshot.isRunning || hasPausedOrQueued) && !preferences.paused) {
-            BackupTransferService.pause(activity)
-            redraw()
-        })
-        container.addView(button("Resume backup", preferences.paused || (hasPausedOrQueued && !liveSnapshot.isRunning && !busy)) {
-            requestNotificationsIfNeeded()
-            BackupTransferService.resume(activity)
-            redraw()
-        })
-        container.addView(button("Cancel backup", liveSnapshot.isRunning || hasPausedOrQueued) { cancelBackup() })
-        container.addView(button("Retry failed items", available && !busy && failed.isNotEmpty()) { backup(failed.map { it.key }) })
+        if (liveSnapshot.isRunning || hasPausedOrQueued || preferences.paused) {
+            container.addView(button("Pause backup", (liveSnapshot.isRunning || hasPausedOrQueued) && !preferences.paused) {
+                BackupTransferService.pause(activity)
+                redraw()
+            })
+            container.addView(button("Resume backup", preferences.paused || (hasPausedOrQueued && !liveSnapshot.isRunning && !busy)) {
+                requestNotificationsIfNeeded()
+                BackupTransferService.resume(activity)
+                redraw()
+            })
+            container.addView(button("Cancel backup", liveSnapshot.isRunning || hasPausedOrQueued) { cancelBackup() })
+        }
+        if (failed.isNotEmpty()) container.addView(button("Retry failed items", available && !busy) { backup(failed.map { it.key }) })
         container.addView(button("Folder backup settings") { chooseAlbums() })
         container.addView(button(if (preferences.automatic) "Disable automatic backup" else "Enable automatic backup") {
             if (preferences.automatic) {
@@ -1081,11 +1164,14 @@ class BackupPanel(private val activity: Activity) {
                 refresh()
             }
         })
+        val tools = card()
+        page.addView(tools)
+        tools.addView(heading("Manage backups"))
         // Backup Library remains accessible offline using locally cached SQLite metadata & thumbnails.
-        container.addView(button(if (available) "Offline Backup Library" else "Offline Backup Library (offline cache)",
+        tools.addView(button(if (available) "Offline Backup Library" else "Offline Backup Library (offline cache)",
             !busy && preferences.server.isNotBlank()) { openLibrary() })
         // Free Up Space strictly requires live verified backups on an available destination.
-        container.addView(button("Free up space", available && !busy && backedLive > 0) { freeSpace() })
+        tools.addView(button("Free up space", available && !busy && backedLive > 0) { freeSpace() })
 
         val recent = cachedLibraryManifest.sortedByDescending { it.backedUp }.take(5)
         if (recent.isNotEmpty()) {
@@ -1093,7 +1179,8 @@ class BackupPanel(private val activity: Activity) {
                 val locTag = it.locationName.ifBlank { it.locationId.take(8) }
                 "• ${it.name} (${bytes(it.size)}) · ${it.state} · $locTag · ${date(it.backedUp)}"
             }
-            container.addView(label("\nRecent backup history\n$historyText", 13f))
+            tools.addView(heading("Recent backups"))
+            tools.addView(label(historyText, 13f))
         }
     }
 
@@ -1273,12 +1360,43 @@ class BackupPanel(private val activity: Activity) {
         val pad = (14 * resources.displayMetrics.density).toInt()
         setPadding(pad, pad / 2, pad, pad / 2)
     }
-    private fun label(value: String, size: Float = 16f) = TextView(activity).apply { text = value; textSize = size }
-    private fun button(title: String, enabled: Boolean = true, action: () -> Unit) = Button(activity).apply {
-        text = title
-        isEnabled = enabled
-        setOnClickListener { action() }
+    private fun card() = column().apply {
+        background = rounded(colors.card, context.dp(20))
+        setPadding(context.dp(16), context.dp(12), context.dp(16), context.dp(12))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = context.dp(12) }
     }
+
+    private fun label(value: String, size: Float = 15f) = TextView(activity).apply {
+        text = value
+        textSize = size
+        setTextColor(colors.secondary)
+        setLineSpacing(0f, 1.12f)
+        setPadding(0, context.dp(3), 0, context.dp(5))
+    }
+
+    private fun heading(value: String, size: Float = 19f) = label(value, size).apply {
+        isAccessibilityHeading = true
+        setTextColor(colors.text)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun button(title: String, enabled: Boolean = true, primary: Boolean = false, action: () -> Unit) =
+        Button(activity).apply {
+            text = title
+            textSize = 14f
+            isAllCaps = false
+            isEnabled = enabled
+            stateListAnimator = null
+            minHeight = context.dp(52)
+            val ink = if (primary && enabled) colors.onAccent else colors.accent
+            val fill = if (primary && enabled) colors.accent else colors.inset
+            setTextColor(if (enabled) ink else colors.secondary)
+            alpha = if (enabled) 1f else 0.65f
+            background = InsetDrawable(ripple(fill, context.dp(16), ink), 0, context.dp(3), 0, context.dp(3))
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+            setOnClickListener { action() }
+        }
+
     private fun bytes(value: Long) = Formatter.formatShortFileSize(activity, value)
     private fun date(value: Long) = if (value <= 0) "never" else DateFormat.getDateFormat(activity).format(Date(value))
 

@@ -19,13 +19,21 @@ internal open class MapControls(val a: Activity) {
         text = value; textSize = 14f; setTextColor(colors.text); setPadding(a.dp(9),a.dp(5),a.dp(9),a.dp(5))
     }
     fun action(value: String, click: () -> Unit) = label(value).apply {
-        minHeight = a.dp(46); minWidth = a.dp(44); gravity = Gravity.CENTER
-        setTextColor(colors.accent); background = rounded(colors.selected,a.dp(14))
+        minHeight = a.dp(48)
+        minWidth = a.dp(48)
+        gravity = Gravity.CENTER
+        isFocusable = true
+        setTextColor(colors.accent)
+        background = android.graphics.drawable.InsetDrawable(
+            ripple(colors.selected, a.dp(20), colors.accent), 0, a.dp(4), 0, a.dp(4),
+        )
+        setPadding(a.dp(14), a.dp(6), a.dp(14), a.dp(6))
         setOnClickListener { click() }
-        layoutParams = LinearLayout.LayoutParams(-2,-2).apply { setMargins(3,3,3,3) }
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(a.dp(3), 0, a.dp(3), 0) }
     }
     fun column() = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(colors.card) }
     fun row(vararg controls: View) = HorizontalScrollView(a).apply {
+        isHorizontalScrollBarEnabled = false
         addView(LinearLayout(a).apply { controls.forEach { addView(it) } })
     }
     fun AlertDialog.Builder.present() = show().also { d ->

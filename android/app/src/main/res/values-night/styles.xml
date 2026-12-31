@@ -1,6 +1,6 @@
 <resources>
     <style name="Theme.PocketDrive" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:colorAccent">#9BD4BB</item>
-        <item name="android:windowBackground">#141619</item>
+        <item name="android:colorAccent">#BDB8FF</item>
+        <item name="android:windowBackground">#10121C</item>
     </style>
 </resources>

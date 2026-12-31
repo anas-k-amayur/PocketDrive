@@ -1,11 +1,9 @@
 package com.pocketdrive.mobile.gallery
 
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.CancellationSignal
 import android.util.LruCache
@@ -17,6 +15,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
+import com.pocketdrive.mobile.R
 import java.io.Closeable
 import java.time.Instant
 import java.time.LocalDate
@@ -29,26 +28,6 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import kotlin.math.roundToInt
-
-internal class GalleryColors(context: Context) {
-    val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-        Configuration.UI_MODE_NIGHT_YES
-    val surface = Color.parseColor(if (dark) "#141619" else "#FAFAF8")
-    val card = Color.parseColor(if (dark) "#202328" else "#FFFFFF")
-    val inset = Color.parseColor(if (dark) "#272C31" else "#EDF1EE")
-    val text = Color.parseColor(if (dark) "#F3F5F6" else "#202724")
-    val secondary = Color.parseColor(if (dark) "#ACB6BD" else "#52605B")
-    val accent = Color.parseColor(if (dark) "#9BD4BB" else "#216447")
-    val selected = Color.parseColor(if (dark) "#214634" else "#DBEFE3")
-    val line = Color.parseColor(if (dark) "#373B41" else "#DCE4DE")
-}
-
-internal fun Context.dp(value: Int): Int =
-    (resources.displayMetrics.density * value).roundToInt()
-
-internal fun rounded(color: Int, radius: Int): GradientDrawable =
-    GradientDrawable().apply { setColor(color); cornerRadius = radius.toFloat() }
 
 internal fun backupLabel(state: String): String = when (state) {
     "backed_up" -> "Backed up"
@@ -171,10 +150,10 @@ internal class GalleryGrid(
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         if (viewType == 1) return PictureHolder()
         return DayHolder(TextView(context).apply {
-            setPadding(context.dp(14), context.dp(13), context.dp(14), context.dp(9))
+            setPadding(context.dp(12), context.dp(16), context.dp(12), context.dp(8))
             setTextColor(colors.text)
             textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             isAccessibilityHeading = true
             layoutParams = RecyclerView.LayoutParams(-1, -2)
         })
@@ -208,25 +187,40 @@ internal class GalleryGrid(
             scaleType = ImageView.ScaleType.CENTER_CROP
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        private val badge = overlay(Gravity.TOP or Gravity.END, 23)
-        private val checked = overlay(Gravity.TOP or Gravity.START, 23).apply {
-            text = "✓"
-            background = rounded(Color.rgb(30, 97, 63), context.dp(12))
+        private val badge = icon(Gravity.END)
+        private val checked = icon(Gravity.START).apply {
+            setImageResource(R.drawable.tile_selected)
+            background = rounded(0xFF5046C7.toInt(), context.dp(12)).apply {
+                setStroke(context.dp(2), Color.WHITE)
+            }
         }
-        private val length = overlay(Gravity.BOTTOM or Gravity.END, -2)
-        private val selectionShade = View(context).apply { setBackgroundColor(0x55377e54) }
+        private val length = TextView(context).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            background = rounded(0xBB131525.toInt(), context.dp(10))
+            setCompoundDrawablesWithIntrinsicBounds(R.drawable.tile_play, 0, 0, 0)
+            setPadding(context.dp(3), 0, context.dp(6), 0)
+            tile.addView(this, FrameLayout.LayoutParams(-2, context.dp(20), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, context.dp(4), context.dp(4))
+            })
+        }
+        private val selectionShade = View(context).apply { setBackgroundColor(0x555046C7) }
 
         init {
             tile.addView(image, 0, FrameLayout.LayoutParams(-1, -1))
             tile.addView(selectionShade, 1, FrameLayout.LayoutParams(-1, -1))
-            tile.setBackgroundColor(colors.inset)
+            tile.background = rounded(colors.inset, context.dp(10))
+            tile.clipToOutline = true
+            tile.foreground = ripple(Color.TRANSPARENT, context.dp(10), Color.WHITE)
             tile.isFocusable = true
             tile.isClickable = true
         }
 
         fun bind(media: LocalMedia) {
             tile.layoutParams = RecyclerView.LayoutParams(-1, cellPixels).apply {
-                setMargins(context.dp(1), context.dp(1), context.dp(1), context.dp(1))
+                setMargins(context.dp(2), context.dp(2), context.dp(2), context.dp(2))
             }
             length.visibility = if (media.isVideo) View.VISIBLE else View.GONE
             length.text = durationLabel(media.duration)
@@ -248,40 +242,36 @@ internal class GalleryGrid(
                 "waiting_for_network", "waiting_for_server", "retrying", "paused" -> Color.rgb(161, 79, 16)
                 "failed", "missing_on_destination" -> Color.rgb(163, 34, 39)
                 "modified" -> Color.rgb(161, 79, 16)
-                else -> Color.rgb(66, 74, 81)
+                else -> 0xAA111426.toInt()
             }
-            badge.text = when (state) {
-                "backed_up" -> "✓"
-                "backed_up_offline" -> "◈"
-                "missing_on_destination" -> "⚠"
-                "not_backed_up" -> "↑"
-                "queued" -> "…"
-                "backing_up", "retrying" -> "↻"
-                "verifying" -> "◎"
-                "waiting_for_network", "waiting_for_server" -> "⋯"
-                "paused" -> "⏸"
-                "failed" -> "!"
-                "modified" -> "Δ"
-                else -> "?"
-            }
-            badge.background = rounded(color, context.dp(12))
+            badge.setImageResource(when (state) {
+                "backed_up" -> R.drawable.tile_backed_up
+                "backed_up_offline" -> R.drawable.tile_offline
+                "missing_on_destination" -> R.drawable.tile_missing
+                "not_backed_up" -> R.drawable.tile_upload
+                "queued" -> R.drawable.tile_queued
+                "backing_up", "retrying" -> R.drawable.tile_sync
+                "verifying" -> R.drawable.tile_verify
+                "waiting_for_network", "waiting_for_server" -> R.drawable.tile_wait
+                "paused" -> R.drawable.tile_paused
+                "failed" -> R.drawable.tile_failed
+                "modified" -> R.drawable.tile_modified
+                else -> R.drawable.tile_unknown
+            })
+            badge.background = rounded(color, context.dp(11))
+            tile.isSelected = selected
             tile.contentDescription = listOfNotNull(
                 media.name, length.text.takeIf { media.isVideo }, backupLabel(state),
                 "Selected".takeIf { selected },
             ).joinToString(", ")
         }
 
-        private fun overlay(gravity: Int, width: Int): TextView = TextView(context).also { overlay ->
-            overlay.gravity = Gravity.CENTER
-            overlay.textSize = 12f
-            overlay.typeface = Typeface.DEFAULT_BOLD
-            overlay.setTextColor(Color.WHITE)
-            overlay.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            overlay.background = rounded(0xCC202523.toInt(), context.dp(8))
-            if (width < 0) overlay.setPadding(context.dp(7), 0, context.dp(7), 0)
-            tile.addView(overlay, FrameLayout.LayoutParams(
-                if (width < 0) width else context.dp(width), context.dp(23), gravity,
-            ).apply { setMargins(context.dp(6), context.dp(6), context.dp(6), context.dp(6)) })
+        private fun icon(side: Int) = ImageView(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            scaleType = ImageView.ScaleType.CENTER
+            tile.addView(this, FrameLayout.LayoutParams(context.dp(22), context.dp(22), Gravity.TOP or side).apply {
+                setMargins(context.dp(5), context.dp(5), context.dp(5), 0)
+            })
         }
     }
 }

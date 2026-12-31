@@ -10,13 +10,18 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.InsetDrawable
+import android.text.TextUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
@@ -46,7 +51,9 @@ import com.pocketdrive.mobile.gallery.LocalMedia
 import com.pocketdrive.mobile.gallery.MediaCatalog
 import com.pocketdrive.mobile.gallery.MediaViewer
 import com.pocketdrive.mobile.gallery.Thumbnails
+import com.pocketdrive.mobile.gallery.SwipeFrame
 import com.pocketdrive.mobile.gallery.dp
+import com.pocketdrive.mobile.gallery.ripple
 import com.pocketdrive.mobile.gallery.rounded
 import com.pocketdrive.mobile.places.MapPanel
 import com.pocketdrive.mobile.places.Places
@@ -56,8 +63,12 @@ import java.util.concurrent.Future
 
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class MainActivity : Activity() {
-    private enum class Tab(val title: String) {
-        PHOTOS("Photos"), ALBUMS("Albums"), MAP(""), BACKUP("Backup"), SETTINGS("Settings"),
+    private enum class Tab(val title: String, val icon: Int) {
+        PHOTOS("Photos", R.drawable.ic_photos),
+        ALBUMS("Albums", R.drawable.ic_albums),
+        MAP("", R.drawable.ic_map),
+        BACKUP("Backup", R.drawable.ic_backup),
+        SETTINGS("Settings", R.drawable.ic_settings),
     }
     private enum class Filter(val title: String) {
         ALL("All media"), PHOTOS("Photos only"), VIDEOS("Videos only"), BACKED("Backed up"),
@@ -67,7 +78,12 @@ class MainActivity : Activity() {
     private lateinit var colors: GalleryColors
     private lateinit var shell: FrameLayout
     private lateinit var main: LinearLayout
+    private lateinit var brandBar: LinearLayout
     private lateinit var body: FrameLayout
+    private lateinit var pager: SwipeFrame
+    private var photoPosition: Parcelable? = null
+    private var albumsPosition: Parcelable? = null
+    private var albumList: RecyclerView? = null
     private lateinit var navigation: LinearLayout
     private lateinit var thumbnails: Thumbnails
     private lateinit var catalog: MediaCatalog
@@ -84,6 +100,8 @@ class MainActivity : Activity() {
     private lateinit var folderBackupButton: TextView
     private lateinit var permissionBar: LinearLayout
     private lateinit var filters: LinearLayout
+    private lateinit var filterStrip: HorizontalScrollView
+    private lateinit var gridButton: ImageView
     private lateinit var empty: TextView
     private var albumAdapter: AlbumAdapter? = null
     private var viewer: MediaViewer? = null
@@ -148,24 +166,40 @@ class MainActivity : Activity() {
             insets
         }
         main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        shell.addView(main, FrameLayout.LayoutParams(-1, -1))
-        val brand = label("PocketDrive", 26, bold = true).apply {
-            setPadding(dp(16), dp(12), dp(16), dp(4))
-            isAccessibilityHeading = true
-        }
-        main.addView(brand)
-        main.addView(panel.header, LinearLayout.LayoutParams(-1, -2).apply {
-            setMargins(dp(12), 0, dp(12), dp(4))
-        })
         body = FrameLayout(this)
+        pager = SwipeFrame(
+            this, content = body,
+            canSwipe = { event -> !selectionState.isActive && !ownsDrag(main, event) },
+            canNavigate = { tab.ordinal + it in Tab.entries.indices },
+            navigate = { showTab(Tab.entries[tab.ordinal + it]) },
+        )
+        pager.addView(main, FrameLayout.LayoutParams(-1, -1))
+        shell.addView(pager, FrameLayout.LayoutParams(-1, -1))
+        panel.onOpenBackup = { showTab(Tab.BACKUP) }
+        brandBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(5), dp(16), dp(3))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_pocketdrive)
+            }, LinearLayout.LayoutParams(dp(30), dp(30)))
+            addView(label("PocketDrive", 20, bold = true).apply {
+                setPadding(dp(10), 0, dp(4), 0)
+                letterSpacing = -0.03f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(panel.header)
+        }
+        main.addView(brandBar)
         main.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         navigation = LinearLayout(this).apply {
             setBackgroundColor(colors.card)
-            setPadding(dp(5), dp(4), dp(5), dp(4))
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            elevation = dp(3).toFloat()
         }
         main.addView(navigation, LinearLayout.LayoutParams(-1, -2))
         setContentView(root)
-        showTab(if (savedInstanceState?.getBoolean("map") == true) Tab.MAP else Tab.PHOTOS)
+        showTab(Tab.entries.firstOrNull { it.name == savedInstanceState?.getString("tab") } ?: Tab.PHOTOS)
         panel.onChanged = {
             handler.removeCallbacks(refreshStatus)
             handler.postDelayed(refreshStatus, 160)
@@ -201,7 +235,8 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (tab == Tab.PHOTOS) grid.post { refreshPhotos() }
+        updateBars()
+        if (tab == Tab.PHOTOS) grid.post { if (tab == Tab.PHOTOS) refreshPhotos() }
     }
 
     private fun scan() {
@@ -237,17 +272,65 @@ class MainActivity : Activity() {
         } else if (tab == Tab.ALBUMS) refreshAlbums()
     }
 
+    // Horizontal controls own the entire gesture, including at their scroll boundaries.
+    private fun ownsDrag(view: View, event: MotionEvent): Boolean {
+        if (view is HorizontalScrollView || view is Switch || view === mapPanel.map) return true
+        if (view !is ViewGroup) return false
+        val bounds = Rect()
+        for (i in view.childCount - 1 downTo 0) {
+            val child = view.getChildAt(i)
+            if (child.getGlobalVisibleRect(bounds) && bounds.contains(event.rawX.toInt(), event.rawY.toInt())) {
+                return ownsDrag(child, event)
+            }
+        }
+        return false
+    }
+
+    private fun navItem(entry: Tab): View {
+        val active = entry == tab
+        val title = if (entry == Tab.MAP) getString(R.string.map_tab) else entry.title
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isSelected = active
+            isFocusable = true
+            contentDescription = title
+            background = ripple(Color.TRANSPARENT, dp(20), colors.accent)
+            addView(ImageView(context).apply {
+                setImageResource(entry.icon)
+                setColorFilter(if (active) colors.accent else colors.secondary)
+                scaleType = ImageView.ScaleType.CENTER
+                if (active) background = rounded(colors.selected, dp(18))
+            }, LinearLayout.LayoutParams(dp(54), dp(32)))
+            addView(label(title, 12, bold = active, secondary = !active).apply {
+                if (active) setTextColor(colors.accent)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, dp(2))
+            })
+            setOnClickListener { if (!active) showTab(entry) }
+        }
+    }
+
     private fun showTab(next: Tab) {
+        val direction = next.ordinal.compareTo(tab.ordinal)
+        if (direction != 0) {
+            if (tab == Tab.PHOTOS && ::gridLayout.isInitialized && album?.first == selectionState.activeFolderKey) {
+                photoPosition = gridLayout.onSaveInstanceState()
+            }
+            albumsPosition = albumList?.layoutManager?.onSaveInstanceState() ?: albumsPosition
+            selectionState.resetForTabChange()
+        }
         mapPanel.detach()
-        if (tab != next) selectionState.resetForTabChange()
         tab = next
         albumAdapter = null
+        albumList = null
         body.removeAllViews()
         navigation.removeAllViews()
         for (entry in Tab.entries) {
-            val active = entry == tab
-            navigation.addView(action(if (entry == Tab.MAP) getString(R.string.map_tab) else entry.title, active) { showTab(entry) },
-                LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+            navigation.addView(navItem(entry), LinearLayout.LayoutParams(0, -2, 1f))
         }
         when (next) {
             Tab.PHOTOS -> buildPhotos()
@@ -256,13 +339,20 @@ class MainActivity : Activity() {
             Tab.BACKUP -> body.addView(panel.dashboard(), FrameLayout.LayoutParams(-1, -1))
             Tab.SETTINGS -> buildSettings()
         }
+        updateBars()
+        if (direction != 0) pager.enter(direction)
         updateBackGesture()
     }
 
     private fun buildPhotos() {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         selectionState.onFolderChanged(album?.first)
-        folderTitleLabel = label("", 19, bold = true).apply { isAccessibilityHeading = true }
+        folderTitleLabel = label("", if (album == null) 27 else 21, bold = true).apply {
+            isAccessibilityHeading = true
+            letterSpacing = -0.025f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         folderExcludedBadge = label("Excluded", 11, bold = true).apply {
             setPadding(dp(7), dp(2), dp(7), dp(2))
             setTextColor(0xFFFFFFFF.toInt())
@@ -279,35 +369,36 @@ class MainActivity : Activity() {
             val folderItems = library.filter { it.albumKey == activeAlbum.first }
             panel.backupFolder(activeAlbum.first, activeAlbum.second, folderItems)
         }
-        val galleryTitle = LinearLayout(this).apply {
+        page.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(4), dp(12), 0)
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(folderTitleLabel)
-                addView(folderExcludedBadge, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            if (album != null) addView(action("All photos") {
+            setPadding(dp(18), dp(2), dp(10), dp(2))
+            addView(folderTitleLabel, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(folderExcludedBadge)
+            if (album == null) addView(folderSelectButton)
+            gridButton = ImageView(context).apply {
+                contentDescription = "Choose grid density"
+                setImageResource(R.drawable.ic_grid)
+                setColorFilter(colors.secondary)
+                scaleType = ImageView.ScaleType.CENTER
+                background = ripple(Color.TRANSPARENT, dp(24), colors.accent)
+                isFocusable = true
+                setOnClickListener { chooseDensity() }
+            }
+            addView(gridButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        })
+        if (album != null) page.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            addView(action("All photos") {
                 album = null
                 selectionState.onFolderChanged(null)
                 showTab(Tab.PHOTOS)
-            }.apply { setPadding(dp(8), 0, dp(8), 0) })
-            addView(action("Grid") { chooseDensity() }.apply {
-                contentDescription = "Choose grid density"
-                setPadding(dp(8), 0, dp(8), 0)
             })
-        }
-        page.addView(galleryTitle)
-        val folderActionsRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(4), dp(12), dp(2))
-            addView(folderSelectButton, LinearLayout.LayoutParams(-2, dp(40)).apply { setMargins(0, 0, dp(6), 0) })
-            if (album != null) {
-                addView(folderBackupButton, LinearLayout.LayoutParams(-2, dp(40)).apply { setMargins(0, 0, dp(6), 0) })
-            }
-        }
-        page.addView(folderActionsRow)
+            addView(folderSelectButton, LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(dp(6), 0, dp(6), 0)
+            })
+            addView(folderBackupButton, LinearLayout.LayoutParams(0, -2, 1f))
+        })
         folderProgressBar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(2), dp(12), dp(2))
@@ -324,15 +415,15 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(2), dp(12), dp(4))
         }
         page.addView(selectionBar)
-        val scroller = HorizontalScrollView(this).apply {
+        filterStrip = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             clipToPadding = false
-            setPadding(dp(10), dp(3), dp(10), dp(4))
+            setPadding(dp(13), 0, dp(13), 0)
         }
         filters = LinearLayout(this)
-        scroller.addView(filters)
-        page.addView(scroller)
-        grid = RecyclerView(this).apply { clipToPadding = false; setPadding(dp(2), 0, dp(2), dp(4)) }
+        filterStrip.addView(filters)
+        page.addView(filterStrip)
+        grid = RecyclerView(this).apply { clipToPadding = false; setPadding(dp(6), 0, dp(6), dp(4)) }
         gridAdapter = GalleryGrid(this, colors, thumbnails, panel::status, selectionState::isSelected,
             open = { if (!selectionState.isActive) showViewer(it) else toggleSelection(it) }, select = ::toggleSelection)
         gridLayout = GridLayoutManager(this, columns).apply {
@@ -346,24 +437,37 @@ class MainActivity : Activity() {
         enableGridPinch()
         empty = label("", 15, secondary = true).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(24), dp(20), dp(24), dp(20))
+            setPadding(dp(32), dp(12), dp(32), dp(12))
+            setCompoundDrawables(null, getDrawable(R.drawable.ic_photos)?.apply {
+                mutate().setTint(colors.accent)
+                setBounds(0, 0, dp(40), dp(40))
+            }, null, null)
+            compoundDrawablePadding = dp(12)
         }
         page.addView(FrameLayout(this).apply {
             addView(grid, FrameLayout.LayoutParams(-1, -1))
-            addView(empty, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
         }, LinearLayout.LayoutParams(-1, 0, 1f))
         body.addView(page, FrameLayout.LayoutParams(-1, -1))
         refreshPermissions()
         refreshFilters()
         refreshPhotos()
-        grid.post { if (tab == Tab.PHOTOS) refreshPhotos() }
+        photoPosition?.let { gridLayout.onRestoreInstanceState(it) }
+        photoPosition = null
+        grid.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+            if (r - l != oldR - oldL) grid.post { if (tab == Tab.PHOTOS) refreshPhotos() }
+        }
     }
 
     private fun refreshPermissions() {
         permissionBar.removeAllViews()
+        val tools = if (hasLibraryAccess() || album != null) View.VISIBLE else View.GONE
+        folderSelectButton.visibility = tools
+        gridButton.visibility = tools
+        filterStrip.visibility = tools
         if (hasFullLibraryAccess()) return
         val title = if (hasLibraryAccess()) "Manage accessible media" else "Allow photo and video access"
-        permissionBar.addView(action(title) { requestLibraryAccess() })
+        permissionBar.addView(action(title, active = true) { requestLibraryAccess() })
     }
 
     private fun refreshFilters() {
@@ -374,8 +478,11 @@ class MainActivity : Activity() {
                 refreshFilters()
                 refreshPhotos()
                 grid.scrollToPosition(0)
+            }.apply {
+                isSelected = choice == filter
+                if (isSelected) post { requestRectangleOnScreen(Rect(0, 0, width, height), true) }
             },
-            LinearLayout.LayoutParams(-2, dp(43)).apply { setMargins(dp(3), 0, dp(3), 0) },
+            LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(3), 0, dp(3), 0) },
         )
     }
 
@@ -412,7 +519,7 @@ class MainActivity : Activity() {
             }
         }
         val space = grid.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        gridAdapter.show(visible, ((space - dp(4)) / columns - dp(2)).coerceAtLeast(dp(32)))
+        gridAdapter.show(visible, ((space - grid.paddingLeft - grid.paddingRight) / columns - dp(4)).coerceAtLeast(dp(32)))
         empty.visibility = if (visible.isEmpty()) View.VISIBLE else View.GONE
         empty.text = when {
             !hasLibraryAccess() -> "Grant access to see photos and videos on this phone."
@@ -430,8 +537,15 @@ class MainActivity : Activity() {
         gridAdapter.refreshBadges()
     }
 
+    private fun updateBars() {
+        val compact = resources.configuration.screenHeightDp < 480
+        brandBar.visibility = if (compact) View.GONE else View.VISIBLE
+        navigation.visibility = if (compact && selectionState.isActive) View.GONE else View.VISIBLE
+    }
+
     private fun refreshSelection() {
         updateBackGesture()
+        updateBars()
         if (::folderSelectButton.isInitialized) {
             folderSelectButton.text = if (selectionState.isActive) "Done" else "Select"
         }
@@ -491,12 +605,19 @@ class MainActivity : Activity() {
                 if (!isEnabled) alpha = 0.45f
                 setPadding(dp(8), 0, dp(8), 0)
             })
-            addView(action("Done") { clearSelection() }.apply {
-                setPadding(dp(8), 0, dp(8), 0)
-            })
         }
-        selectionBar.addView(topRow)
-        selectionBar.addView(actionRow)
+        for (row in listOf(topRow, actionRow)) {
+            for (i in 1 until row.childCount) {
+                (row.getChildAt(i).layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
+            }
+        }
+        if (resources.configuration.screenWidthDp >= 680 && resources.configuration.fontScale <= 1.1f) {
+            topRow.addView(actionRow, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+            selectionBar.addView(topRow)
+        } else {
+            selectionBar.addView(topRow)
+            selectionBar.addView(actionRow)
+        }
     }
 
     private fun clearSelection() {
@@ -546,21 +667,37 @@ class MainActivity : Activity() {
 
     private fun buildAlbums() {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        page.addView(label("Albums", 20, bold = true).apply {
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+        page.addView(label("Albums", 27, bold = true).apply {
+            setPadding(dp(18), dp(8), dp(18), dp(12))
             isAccessibilityHeading = true
         })
         val list = RecyclerView(this).apply { layoutManager = LinearLayoutManager(this@MainActivity) }
+        albumList = list
         val adapter = AlbumAdapter()
         albumAdapter = adapter
         list.adapter = adapter
         list.itemAnimator = null
-        page.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        empty = label("", 15, secondary = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+        }
+        page.addView(FrameLayout(this).apply {
+            addView(list, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
         body.addView(page, FrameLayout.LayoutParams(-1, -1))
         refreshAlbums()
+        albumsPosition?.let { list.layoutManager?.onRestoreInstanceState(it) }
     }
 
     private fun refreshAlbums() {
+        empty.visibility = if (library.isEmpty()) View.VISIBLE else View.GONE
+        empty.text = when {
+            !hasLibraryAccess() -> "Allow photo and video access in Photos to see your albums."
+            scanning -> "Loading albums…"
+            readFailed -> "Albums could not be read. Check Android permissions."
+            else -> "No accessible albums."
+        }
         val groups = library.groupBy { it.albumKey }.values
         albumAdapter?.show(groups.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.first().album }))
     }
@@ -579,23 +716,27 @@ class MainActivity : Activity() {
         private val row = itemView as LinearLayout
         val thumbnail = ImageView(this@MainActivity).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(colors.inset, dp(8))
+            background = rounded(colors.inset, dp(14))
             clipToOutline = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         private val name = label("", 16, bold = true)
         private val counts = label("", 13, secondary = true)
         private val auto = Switch(this@MainActivity).apply {
-            text = "Included"
-            setTextColor(colors.secondary)
+            minWidth = dp(48)
+            minHeight = dp(48)
         }
 
         init {
             row.orientation = LinearLayout.HORIZONTAL
             row.gravity = Gravity.CENTER_VERTICAL
-            row.setPadding(dp(12), dp(8), dp(12), dp(8))
-            row.layoutParams = RecyclerView.LayoutParams(-1, -2)
-            row.addView(thumbnail, LinearLayout.LayoutParams(dp(66), dp(66)))
+            row.background = ripple(colors.card, dp(20), colors.accent)
+            row.isFocusable = true
+            row.setPadding(dp(12), dp(12), dp(12), dp(12))
+            row.layoutParams = RecyclerView.LayoutParams(-1, -2).apply {
+                setMargins(dp(14), dp(4), dp(14), dp(6))
+            }
+            row.addView(thumbnail, LinearLayout.LayoutParams(dp(74), dp(74)))
             row.addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), 0, dp(8), 0)
@@ -608,24 +749,22 @@ class MainActivity : Activity() {
         fun bind(items: List<LocalMedia>) {
             val item = items.first()
             val included = panel.albumEnabled(item.albumKey)
-            name.text = if (included) item.album else "${item.album} (Excluded)"
-            row.alpha = if (included) 1f else 0.72f
+            name.text = "${item.album} · ${items.size}"
             val backed = items.count { panel.status(it) in setOf("backed_up", "backed_up_offline") }
-            val stateNote = if (included) "Included in backup" else "Excluded from backup"
-            counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending\n$stateNote"
+            fun describe(enabled: Boolean) {
+                val note = if (enabled) "Included in backup" else "Excluded from backup"
+                counts.text = "$backed backed up · ${items.size - backed} pending\n$note"
+            }
+            describe(included)
             auto.setOnCheckedChangeListener(null)
             auto.isChecked = included
-            auto.text = if (included) "Included" else "Excluded"
             auto.contentDescription = "Include ${item.album} in backup"
             auto.setOnCheckedChangeListener { _, active ->
                 panel.setAlbumEnabled(item.albumKey, active)
-                auto.text = if (active) "Included" else "Excluded"
-                name.text = if (active) item.album else "${item.album} (Excluded)"
-                row.alpha = if (active) 1f else 0.72f
-                counts.text = "${items.size} items · $backed backed up · ${items.size - backed} pending\n" +
-                    if (active) "Included in backup" else "Excluded from backup"
+                describe(active)
             }
             row.setOnClickListener {
+                photoPosition = null
                 album = item.albumKey to item.album
                 selectionState.onFolderChanged(item.albumKey)
                 filter = Filter.ALL
@@ -640,19 +779,42 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(12), dp(12))
         }
-        val heading = label("Settings", 20, bold = true).apply {
-            setPadding(dp(2), dp(8), dp(2), dp(5))
-            isAccessibilityHeading = true
+        fun section(title: String) {
+            page.addView(label(title, 15, bold = true).apply {
+                isAccessibilityHeading = true
+                setTextColor(colors.accent)
+                setPadding(dp(6), dp(18), dp(6), dp(8))
+            })
         }
-        page.addView(heading)
-        page.addView(action("Gallery grid density") { chooseDensity() })
-        page.addView(action(getString(R.string.map_offline)) { mapPanel.packages.show() })
-        page.addView(action(getString(R.string.map_privacy)) { mapPanel.privacy() })
-        page.addView(action("Manage media permissions") {
+        fun setting(title: String, click: () -> Unit) = label(title, 16).apply {
+            isFocusable = true
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(54)
+            setPadding(dp(16), dp(10), dp(12), dp(10))
+            background = ripple(Color.TRANSPARENT, dp(16), colors.accent)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, getDrawable(R.drawable.ic_next)?.apply {
+                mutate().setTint(colors.secondary)
+            }, null)
+            setOnClickListener { click() }
+        }
+        page.addView(label("Settings", 27, bold = true).apply {
+            setPadding(dp(6), dp(8), dp(6), 0)
+            isAccessibilityHeading = true
+        })
+        section("Gallery and privacy")
+        val options = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(colors.card, dp(20))
+        }
+        page.addView(options)
+        options.addView(setting("Gallery grid density") { chooseDensity() })
+        options.addView(setting(getString(R.string.map_offline)) { mapPanel.packages.show() })
+        options.addView(setting(getString(R.string.map_privacy)) { mapPanel.privacy() })
+        options.addView(setting("Manage media permissions") {
             if (hasFullLibraryAccess()) openPermissionSettings() else requestLibraryAccess()
         })
         if (!granted(Manifest.permission.ACCESS_MEDIA_LOCATION)) {
-            page.addView(action("Allow original media metadata") {
+            options.addView(setting("Allow original media metadata") {
                 val permission = Manifest.permission.ACCESS_MEDIA_LOCATION
                 if (preferences.getBoolean("asked_original", false) &&
                     !shouldShowRequestPermissionRationale(permission)) {
@@ -663,6 +825,7 @@ class MainActivity : Activity() {
                 }
             })
         }
+        section("Backup")
         page.addView(panel.settings(), LinearLayout.LayoutParams(-1, -2))
         body.addView(ScrollView(this).apply { addView(page) }, FrameLayout.LayoutParams(-1, -1))
     }
@@ -685,6 +848,7 @@ class MainActivity : Activity() {
             exit = ::closeViewer,
         )
         viewer = opened
+        shell.setBackgroundColor(Color.BLACK)
         main.visibility = View.GONE
         shell.addView(opened.view, FrameLayout.LayoutParams(-1, -1))
         lightSystemBars(false)
@@ -696,6 +860,7 @@ class MainActivity : Activity() {
         opened.close()
         shell.removeView(opened.view)
         viewer = null
+        shell.setBackgroundColor(colors.surface)
         main.visibility = View.VISIBLE
         lightSystemBars(!colors.dark)
         updateBackGesture()
@@ -855,10 +1020,10 @@ class MainActivity : Activity() {
             tab == Tab.PHOTOS && selectionState.isActive -> clearSelection()
             tab == Tab.PHOTOS && album != null -> {
                 album = null
-                selectionState.onFolderChanged(null)
                 showTab(Tab.ALBUMS)
             }
             tab != Tab.PHOTOS -> {
+                if (album != null) photoPosition = null
                 album = null
                 selectionState.onFolderChanged(null)
                 showTab(Tab.PHOTOS)
@@ -873,7 +1038,7 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("map", tab == Tab.MAP)
+        outState.putString("tab", tab.name)
         if (tab == Tab.MAP) mapPanel.saveState(outState)
         super.onSaveInstanceState(outState)
     }
@@ -903,10 +1068,14 @@ class MainActivity : Activity() {
 
     private fun action(title: String, active: Boolean = false, click: () -> Unit) = label(title, 13, bold = active).apply {
         gravity = Gravity.CENTER
-        minHeight = dp(44)
-        setPadding(dp(10), 0, dp(10), 0)
-        setTextColor(if (active) colors.accent else colors.text)
-        background = rounded(if (active) colors.selected else colors.inset, dp(12))
+        minHeight = dp(48)
+        val ink = if (active) colors.onAccent else colors.text
+        setTextColor(ink)
+        background = InsetDrawable(
+            ripple(if (active) colors.accent else colors.inset, dp(24), ink),
+            0, dp(5), 0, dp(5),
+        )
+        setPadding(dp(14), dp(7), dp(14), dp(7))
         isFocusable = true
         setOnClickListener { click() }
     }

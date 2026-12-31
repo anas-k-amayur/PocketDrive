@@ -1,11 +1,13 @@
 package com.pocketdrive.mobile.gallery
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.Typeface
 import android.text.TextUtils
 import android.text.format.Formatter
 import android.view.GestureDetector
@@ -17,14 +19,15 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.MediaController
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.VideoView
+import com.pocketdrive.mobile.R
 import java.io.Closeable
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import kotlin.math.abs
 import kotlin.math.min
 
 internal class MediaViewer(
@@ -48,26 +51,36 @@ internal class MediaViewer(
     private var controls: MediaController? = null
     private var shown = true
     private var infoOpen = false
-    private val title = label(19f).apply {
-        maxLines = 2
-        ellipsize = TextUtils.TruncateAt.END
+    private val title = label(16f).apply {
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.MIDDLE
+        typeface = Typeface.DEFAULT_BOLD
     }
-    private val subtitle = label(13f)
-    private val information = label(14f).apply { setPadding(activity.dp(14), 0, activity.dp(14), activity.dp(10)) }
-    private val frame = FrameLayout(activity)
-    private val previous = button("‹") { navigate(-1) }.apply { contentDescription = "Previous media" }
-    private val next = button("›") { navigate(1) }.apply { contentDescription = "Next media" }
+    private val subtitle = label(12f).apply { setTextColor(0xFFC4C7DE.toInt()) }
+    private val information = label(14f).apply { setPadding(activity.dp(16), 0, activity.dp(16), activity.dp(12)) }
+    private val detailPanel = ScrollView(activity).apply { addView(information) }
+    private var photo: ZoomPhotoView? = null
+    private val frame = SwipeFrame(
+        activity,
+        canSwipe = { photo?.zoomed != true },
+        canNavigate = { index + it in media.indices },
+        navigate = ::navigate,
+        dismiss = exit,
+    )
+    private val previous = iconButton(R.drawable.ic_previous, "Previous media") { navigate(-1) }
+    private val next = iconButton(R.drawable.ic_next, "Next media") { navigate(1) }
     private val current: LocalMedia get() = media[index]
     val mediaKey: String get() = current.key
-    private val backupAction = button("Back Up") { backup(current) }
-    private val deleteBackupAction = button("Del. Backup") { deleteBackup(current) }
+    private val backupAction = button(R.drawable.ic_backup, "Back up") { backup(current) }
 
     val view = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(Color.BLACK)
-        val header = LinearLayout(activity).apply {
+        addView(LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(button("‹") { exit() }.apply { contentDescription = "Close viewer" })
+            setBackgroundColor(0xFF10121C.toInt())
+            setPadding(0, activity.dp(6), 0, activity.dp(6))
+            addView(iconButton(R.drawable.ic_close, "Close viewer", click = exit))
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(title)
@@ -75,17 +88,29 @@ internal class MediaViewer(
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(previous)
             addView(next)
-        }
-        addView(header)
-        addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
-        addView(information)
-        addView(LinearLayout(activity).apply {
-            addView(backupAction, LinearLayout.LayoutParams(0, activity.dp(50), 1f))
-            addView(deleteBackupAction, LinearLayout.LayoutParams(0, activity.dp(50), 1f))
-            addAction("Share") { share(current) }
-            addAction("Info") { infoOpen = !infoOpen; updateDetails() }
-            addAction("Del. Phone") { deleteLocal(current) }
         })
+        addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+        addView(detailPanel, LinearLayout.LayoutParams(-1, 0, 0.65f))
+        addView(LinearLayout(activity).apply {
+            setBackgroundColor(0xFF10121C.toInt())
+            setPadding(activity.dp(6), activity.dp(6), activity.dp(6), activity.dp(6))
+            fun addAction(action: View) = addView(action, LinearLayout.LayoutParams(0, -2, 1f))
+            addAction(backupAction)
+            addAction(button(R.drawable.ic_share, "Share") { share(current) })
+            addAction(button(R.drawable.ic_info, "Info") { infoOpen = !infoOpen; updateDetails() })
+            addAction(button(R.drawable.ic_delete, "Delete") { chooseCopy() })
+        })
+    }
+
+    private fun chooseCopy() {
+        val item = current
+        val choices = if (canDeleteBackup(item)) arrayOf("Delete from phone", "Delete Windows backup")
+            else arrayOf("Delete from phone")
+        AlertDialog.Builder(activity).setTitle("Which copy?")
+            .setItems(choices) { _, choice ->
+                if (choice == 0) deleteLocal(item) else if (canDeleteBackup(item)) deleteBackup(item)
+            }
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     init { render() }
@@ -98,10 +123,7 @@ internal class MediaViewer(
         subtitle.text = listOfNotNull(date, state).joinToString(" · ")
         backupAction.isEnabled = canBackup()
         backupAction.alpha = if (backupAction.isEnabled) 1f else 0.45f
-        deleteBackupAction.isEnabled = canDeleteBackup(item)
-        deleteBackupAction.alpha = if (deleteBackupAction.isEnabled) 1f else 0.45f
-        deleteBackupAction.contentDescription = "Delete Windows backup copy only"
-        information.visibility = if (infoOpen) View.VISIBLE else View.GONE
+        detailPanel.visibility = if (infoOpen) View.VISIBLE else View.GONE
         information.text = listOfNotNull(
             date?.let { "Captured  $it" },
             "File size  ${Formatter.formatFileSize(activity, item.size)}",
@@ -121,16 +143,21 @@ internal class MediaViewer(
         val target = index + delta
         if (target in media.indices) {
             index = target
+            detailPanel.scrollTo(0, 0)
             render()
+            frame.enter(delta)
         }
     }
 
     private fun render() {
         decodeTask?.cancel(true)
         stopVideo()
+        photo = null
         frame.removeAllViews()
         previous.isEnabled = index > 0
         next.isEnabled = index < media.lastIndex
+        previous.alpha = if (previous.isEnabled) 1f else 0.35f
+        next.alpha = if (next.isEnabled) 1f else 0.35f
         updateDetails()
         val item = current
         if (item.isVideo) {
@@ -156,9 +183,9 @@ internal class MediaViewer(
             return
         }
         val image = ZoomPhotoView(activity).apply {
-            onNavigate = ::navigate
             contentDescription = item.name
         }
+        photo = image
         frame.addView(image, FrameLayout.LayoutParams(-1, -1))
         val screen = activity.resources.displayMetrics
         val maxSide = (maxOf(screen.widthPixels, screen.heightPixels) * 2).coerceAtMost(2560)
@@ -181,20 +208,29 @@ internal class MediaViewer(
         }
     }
 
-    private fun LinearLayout.addAction(text: String, click: () -> Unit) {
-        addView(button(text, click), LinearLayout.LayoutParams(0, activity.dp(50), 1f))
-    }
-
     private fun label(size: Float) = TextView(activity).apply {
         setTextColor(Color.WHITE)
         textSize = size
     }
 
-    private fun button(value: String, click: () -> Unit) = label(15f).apply {
-        text = value
+    private fun iconButton(icon: Int, name: String, click: () -> Unit) = ImageView(activity).apply {
+        contentDescription = name
+        setImageResource(icon)
+        scaleType = ImageView.ScaleType.CENTER
+        minimumWidth = activity.dp(48)
+        minimumHeight = activity.dp(48)
+        background = ripple(Color.TRANSPARENT, activity.dp(24), Color.WHITE)
+        isFocusable = true
+        setOnClickListener { click() }
+    }
+
+    private fun button(icon: Int, name: String, click: () -> Unit) = label(12f).apply {
+        text = name
         gravity = Gravity.CENTER
-        minWidth = activity.dp(48)
-        minHeight = activity.dp(48)
+        setCompoundDrawablesWithIntrinsicBounds(0, icon, 0, 0)
+        compoundDrawablePadding = activity.dp(4)
+        background = ripple(Color.TRANSPARENT, activity.dp(20), Color.WHITE)
+        setPadding(0, activity.dp(8), 0, activity.dp(8))
         isFocusable = true
         setOnClickListener { click() }
     }
@@ -215,7 +251,7 @@ internal class MediaViewer(
 }
 
 private class ZoomPhotoView(context: Context) : ImageView(context) {
-    var onNavigate: (Int) -> Unit = {}
+    val zoomed: Boolean get() = zoom > 1f
     private var zoom = 1f
     private var left = 0f
     private var top = 0f
@@ -243,13 +279,6 @@ private class ZoomPhotoView(context: Context) : ImageView(context) {
             left -= dx
             top -= dy
             applyTransform()
-            return true
-        }
-
-        override fun onFling(start: MotionEvent?, end: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-            if (start == null || zoom > 1f || pinch.isInProgress ||
-                abs(start.x - end.x) < context.dp(64) || abs(velocityX) < abs(velocityY)) return false
-            onNavigate(if (end.x < start.x) 1 else -1)
             return true
         }
     })
